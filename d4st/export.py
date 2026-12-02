@@ -58,7 +58,7 @@ def _specific_name(f: dict, m: dict) -> str:
     if cat == "pii-disclosure":
         # Title by PII TYPE, never by the value — so same-type disclosures MERGE in ASM-NG (groups
         # by name). param is sometimes the entity (EMAIL_ADDRESS) and sometimes the raw value
-        # (support@q4inc.com, from JS scanning); both must collapse to one generic title. The
+        # (a vendor support@ address, from JS scanning); both must collapse to one generic title. The
         # specific value lives in the evidence/description (folded into issueBackground).
         p = param.lower()
         if "@" in param or p.startswith("email"):

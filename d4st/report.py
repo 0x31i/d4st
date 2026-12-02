@@ -280,7 +280,7 @@ VULN_META: dict[str, dict] = {
     # Unauthenticated token / SAS minting: an anonymous caller hits an endpoint that hands back a
     # live credential (Azure Storage SAS, bearer/JWT) with NO session. When proven (the engine's
     # probe got a usable token back, verified=true) this is a Critical pre-auth credential-issuance
-    # primitive. Was absent from the VKB → fell through to "other" (Info); that buried the FHC
+    # primitive. Was absent from the VKB → fell through to "other" (Info); that buried a real
     # unauthenticated SAS-minting endpoint as Information.
     "unauthenticated-token-minting": dict(
         title="Unauthenticated Token / SAS Minting", severity="critical", cwe="CWE-306 / CWE-522",
