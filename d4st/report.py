@@ -533,10 +533,21 @@ _STRONG_CONF = {"certain", "firm", "high"}
 def severity_for(f: dict) -> str:
     """Resolve a single finding's severity deterministically.
 
-    Starts from the finding's category base severity (the VKB), then factors `verified` and
-    `confidence` for the classes where confirmation changes the tier. Returns a severity string
-    from SEV_ORDER. Never raises; unknown categories fall back to the VKB "other" base.
+    An explicit stored severity on the finding (``severity`` / ``store_severity``) is
+    AUTHORITATIVE and wins outright: when a finding carries the engagement's normalized,
+    adjudicated store severity, that is the canonical tier used across the deliverable and
+    must drive the report rather than the category-based heuristic below. Only when no stored
+    severity is present does this fall back to the VKB base modulated by ``verified`` /
+    ``confidence`` (the stock d4st deterministic resolver).
+
+    Returns a severity string from SEV_ORDER. Never raises; unknown categories fall back to
+    the VKB "other" base.
     """
+    override = f.get("severity") or f.get("store_severity")
+    if override:
+        ov = str(override).strip().lower().replace("informational", "info")
+        if ov in SEV_RANK:
+            return ov
     cat = f.get("category", "other")
     base = _meta_for(cat)["severity"]
     verified = f.get("verified")
@@ -917,7 +928,11 @@ pre.repro{background:#08140d;color:#9ff0c0;box-shadow:inset 0 0 0 1px #14311f}
   html,body{background:#fff}
   .report{max-width:none;box-shadow:none;margin:0}
   a{color:var(--ink)}
-  .cover{min-height:96vh;page-break-after:always;break-after:page}
+  /* page margins are owned by @page (below) so every printed page — including
+     mid-finding overflow pages — gets a consistent safe area; drop the section
+     horizontal padding here so the two don't stack into a huge double margin */
+  .pad{padding-left:0;padding-right:0}
+  .cover{min-height:100vh;page-break-after:always;break-after:page;page:cover}
   .section{page-break-before:always;break-before:page}
   .section.first{page-break-before:avoid;break-before:avoid}
   h2,h3{page-break-after:avoid;break-after:avoid}
@@ -929,7 +944,10 @@ pre.repro{background:#08140d;color:#9ff0c0;box-shadow:inset 0 0 0 1px #14311f}
   .proof pre{max-height:none;overflow:visible}   /* no scroll clipping in print */
   .body-screen{display:none}                     /* PDF: hide the full body… */
   .body-print{display:block}                     /* …and show the relevant excerpt instead */
-  @page{size:A4}
+  /* comfortable, consistent page margins (~0.6in) on every content page; the
+     cover is a named page with zero margin so its dark panel stays full-bleed */
+  @page{size:A4;margin:14mm 16mm 16mm 16mm}
+  @page cover{margin:0}
 }
 """
 
@@ -1213,9 +1231,20 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
     # Client deliverable shows real findings only: drop anything the verify pass REFUTED
     # (verified is False) — those are false positives d4st's own verification caught. They remain in
     # the raw result JSON for audit, but a refuted candidate is not a finding and must not ship.
-    findings = [f for f in (result.get("findings", []) or []) if f.get("verified") is not False]
+    _surviving = [f for f in (result.get("findings", []) or []) if f.get("verified") is not False]
+    # Adjudicated false positives (disposition == "false_positive"): candidates the engine
+    # verified but a later analyst review proved benign/non-exploitable. They are NOT live
+    # findings — excluded from every headline and severity count — but are retained in a
+    # dedicated "False Positives (Adjudicated)" section with their adjudicated basis, for the
+    # audit trail. This is distinct from a scanner-refuted candidate (verified is False, dropped
+    # above): the split is driven by disposition so it holds regardless of the verified flag.
+    fp_findings = [f for f in _surviving if f.get("disposition") == "false_positive"]
+    findings = [f for f in _surviving if f.get("disposition") != "false_positive"]
     findings = sorted(findings, key=lambda f: (SEV_RANK.get(severity_for(f), 9),
                                                f.get("category", "")))
+    fp_findings = sorted(fp_findings, key=lambda f: (SEV_RANK.get(
+        str(f.get("adjudication_severity") or severity_for(f)).strip().lower()
+        .replace("informational", "info"), 9), f.get("category", "")))
     sev_counts = Counter(severity_for(f) for f in findings)
     total = len(findings)
     from urllib.parse import urlsplit
@@ -1359,6 +1388,43 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
       {''.join(detail_parts) if detail_parts else "<p class='muted'>No findings were identified for the classes tested.</p>"}
     </section>"""
 
+    # ---------- false positives (adjudicated) ----------
+    # A trailing section listing the candidates adjudicated as false positives, with the
+    # adjudicated severity, verdict and basis. Excluded from the cover strip, the executive
+    # summary and every severity count above; shown here only for completeness and audit.
+    fp_html = ""
+    if fp_findings:
+        _fp_sevcls = {"critical": "critical", "high": "high", "medium": "medium",
+                      "low": "low", "informational": "info", "info": "info"}
+        fp_rows = ""
+        for j, f in enumerate(fp_findings, 1):
+            fm = _meta_for(f.get("category", "other"))
+            adj = str(f.get("adjudication_severity") or severity_for(f)).strip()
+            scls = _fp_sevcls.get(adj.lower(), "info")
+            floc = urlsplit(f.get("url", "")).path or f.get("url", "")
+            reason = f.get("adjudication_reason", "") or ""
+            verdict = f.get("adjudication_verdict", "") or "False Positive"
+            fp_rows += (f"<tr><td class='mono' style='color:var(--ink3)'>{j}</td>"
+                        f"<td>{_esc(fm['title'])}</td>"
+                        f"<td class='mono' style='font-size:11px;color:var(--ink3)'>{_esc(floc)}</td>"
+                        f"<td><span class='sevtag {scls}'>{_esc(adj)}</span></td>"
+                        f"<td class='conftag'>{_esc(verdict)}</td>"
+                        f"<td style='font-size:11.5px;color:var(--ink2)'>{_esc(reason)}</td></tr>")
+        fp_html = f"""
+    <section class="section pad">
+      <div class="eyebrow"><span class="num">05</span> False Positives (Adjudicated) <span class="rule"></span></div>
+      <h2>Adjudicated false positives</h2>
+      <p class="prose">The {len(fp_findings)} candidate{'s' if len(fp_findings) != 1 else ''} below were
+        reviewed after scanning and determined to be false positives. They are excluded from the finding
+        and severity counts above and are recorded here, with the adjudicated severity and the basis for
+        each determination, for completeness and audit.</p>
+      <table class="idxtable">
+        <thead><tr><th>#</th><th>Issue type</th><th>Location</th><th>Adjudicated severity</th>
+          <th>Verdict</th><th>Reason (adjudicated basis)</th></tr></thead>
+        <tbody>{fp_rows}</tbody>
+      </table>
+    </section>"""
+
     # ---------- appendix ----------
     stat_cards = [("Discovered URLs", len(result.get("urls", []) or [])),
                   ("Injection targets", result.get("targets", 0)),
@@ -1377,7 +1443,7 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
                      f"<td class='muted'>{_esc(c.get('note') or '—')}</td></tr>")
     appendix_html = f"""
     <section class="section pad">
-      <div class="eyebrow"><span class="num">05</span> Appendix <span class="rule"></span></div>
+      <div class="eyebrow"><span class="num">06</span> Appendix <span class="rule"></span></div>
       <h2>Coverage &amp; engine health</h2>
       <div class="stats">{scards}</div>
       {warn_html}
@@ -1401,6 +1467,7 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
   {method_html}
   {index_html}
   {findings_html}
+  {fp_html}
   {appendix_html}
   <div class="footer">d4st · {_esc(client)} · {_esc(meta.get('ref') or host)} · confidential</div>
 </div><script>{_JS}</script></body></html>""")
@@ -1417,7 +1484,7 @@ def render_pdf(html: str, out_path: str | None = None) -> bytes:
         raise RuntimeError("Playwright is required for PDF output. Install it with:\n"
                            "  pip install playwright && python -m playwright install chromium") from e
     footer = ("<div style=\"font-family:-apple-system,Segoe UI,Roboto,sans-serif;font-size:8px;color:#8b93a3;"
-              "width:100%;padding:0 13mm;display:flex;justify-content:space-between;\">"
+              "width:100%;padding:0 16mm;display:flex;justify-content:space-between;\">"
               "<span>d4st · confidential</span>"
               "<span>Page <span class=\"pageNumber\"></span> of <span class=\"totalPages\"></span></span></div>")
     with sync_playwright() as p:
@@ -1425,9 +1492,13 @@ def render_pdf(html: str, out_path: str | None = None) -> bytes:
         page = browser.new_page()
         page.set_content(html, wait_until="load")
         page.emulate_media(media="print")
-        pdf_bytes = page.pdf(format="A4", print_background=True,
-                             display_header_footer=True, header_template="<div></div>", footer_template=footer,
-                             margin={"top": "12mm", "bottom": "16mm", "left": "0mm", "right": "0mm"})
+        # Margins are owned by the print stylesheet's @page rules (comfortable ~0.6in
+        # safe area on content pages; a named full-bleed @page for the dark cover).
+        # prefer_css_page_size lets those per-page margins drive the layout so even
+        # mid-finding overflow pages stay inside the safe area — a single global
+        # page.pdf margin can't do that and left content running to the page edges.
+        pdf_bytes = page.pdf(format="A4", print_background=True, prefer_css_page_size=True,
+                             display_header_footer=True, header_template="<div></div>", footer_template=footer)
         browser.close()
     if out_path:
         with open(out_path, "wb") as fh:
