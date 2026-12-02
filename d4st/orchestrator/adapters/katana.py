@@ -2,7 +2,7 @@
 
 Crawls from the target with the captured session, JS-aware, and CRUCIALLY excludes logout
 (and setup/reset) URLs via crawl-out-scope so it does not destroy its own session mid-crawl
-(the DVWA/OCWA logout-link trap). Emits discovered URLs to the frontier.
+(the DVWA logout-link trap). Emits discovered URLs to the frontier.
 """
 
 from __future__ import annotations
