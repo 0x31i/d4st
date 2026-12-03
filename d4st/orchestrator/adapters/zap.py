@@ -62,7 +62,8 @@ def parse_zap(report: dict) -> tuple[list[dict], list[str]]:
                 "solution": alert.get("solution"),
                 "instances": [
                     {"uri": i.get("uri"), "method": i.get("method"),
-                     "param": i.get("param"), "evidence": i.get("evidence")}
+                     "param": i.get("param"), "evidence": i.get("evidence"),
+                     "attack": i.get("attack"), "otherinfo": i.get("otherinfo")}
                     for i in instances
                 ],
                 "count": alert.get("count"),

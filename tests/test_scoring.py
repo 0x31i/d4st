@@ -90,10 +90,13 @@ def test_normalize_zap_expands_instances():
     report = {"site": [{"alerts": [{
         "alert": "SQL Injection", "riskcode": "3", "cweid": "89",
         "instances": [{"uri": "http://dvwa.local/vulnerabilities/sqli/?id=1",
-                       "param": "id", "method": "GET"}],
+                       "param": "id", "method": "GET",
+                       "attack": "1' OR '1'='1", "otherinfo": "boolean"}],
     }]}]}
     out = normalize_zap(report)
     assert out[0].category == C.SQL_INJECTION and out[0].param == "id"
+    assert out[0].instance["attack"] == "1' OR '1'='1"
+    assert out[0].raw["name"] == "SQL Injection"
 
 
 # ----- burp -------------------------------------------------------------------
