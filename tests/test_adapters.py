@@ -109,7 +109,9 @@ ZAP_REPORT = {
                 "desc": "XSS", "solution": "encode",
                 "count": "1",
                 "instances": [{"uri": "http://dvwa/x?name=1", "method": "GET",
-                               "param": "name", "evidence": "<script>"}],
+                               "param": "name", "evidence": "<script>",
+                               "attack": "<script>alert(1)</script>",
+                               "otherinfo": "reflected"}],
             },
             {
                 "pluginid": "10038", "alert": "CSP Header Not Set",
@@ -126,6 +128,8 @@ def test_parse_zap_findings_and_urls():
     assert len(findings) == 2
     xss = next(f for f in findings if "Scripting" in f["name"])
     assert xss["severity"] == "high" and xss["cweid"] == "79"
+    assert xss["instances"][0]["attack"] == "<script>alert(1)</script>"
+    assert xss["instances"][0]["otherinfo"] == "reflected"
     assert "http://dvwa/x?name=1" in urls
     assert "http://dvwa/" in urls
 
