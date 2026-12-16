@@ -74,7 +74,7 @@ def read_member_result(out_path: str) -> dict | None:
 
 # ------------------------------------------------------------------ proof-of-login screenshot -----
 
-def capture_auth_proof(session, url: str, out_path: str, *, timeout: float = 45.0,
+def capture_auth_proof(session, url: str, out_path: str, *, timeout: float = 60.0,
                        band_height: int = 170, band_width: int = 1280) -> dict:
     """Render `url` with the captured `session` applied and screenshot a proof-of-login TOP BAND.
 
@@ -106,8 +106,8 @@ def capture_auth_proof(session, url: str, out_path: str, *, timeout: float = 45.
             init_script=init,
             viewport=(band_width, 900),          # render at a real size so the app lays out correctly
             wait_until="domcontentloaded",        # shell first; then let the SPA's data paint
-            settle_networkidle_ms=9000,           # best-effort: wait for XHRs (capped, never hangs)
-            wait_ms=3000,                         # fixed settle so late-rendering UI is in frame
+            settle_networkidle_ms=12000,          # best-effort: wait for XHRs (capped, never hangs)
+            wait_ms=4000,                         # fixed settle so late-rendering UI is in frame
             clip={"x": 0, "y": 0, "width": band_width, "height": band_height},  # top-chrome band only
             timeout=timeout,
         )
@@ -150,6 +150,37 @@ def embed_png(path: str | None) -> str | None:
         return None
 
 
+import re as _re
+
+# A final URL that landed on a login/sign-in page means the browser render is NOT authenticated —
+# the band would show the login screen, which must never be presented as proof of login.
+_LOGIN_URL_RE = _re.compile(r"(?:/|\b)(login|signin|sign-in|logon|account/login|auth/login)\b",
+                            _re.IGNORECASE)
+
+
+def usable_shot(shot: dict | None, *, min_bytes: int = 4000) -> tuple[bool, str]:
+    """Decide whether a proof screenshot is a genuine logged-in band worth embedding.
+
+    Rejects (with a reason) a shot that: never captured; is near-blank (tiny PNG = the app did not
+    paint in time); or landed on a login page (an unauthenticated render). Prevents a blank or
+    login-screen image from being shown as proof of login."""
+    if not shot or not shot.get("path"):
+        return False, (shot or {}).get("error") or "no screenshot captured"
+    path = shot.get("path")
+    try:
+        if not os.path.exists(path):
+            return False, "screenshot file missing"
+        size = os.path.getsize(path)
+    except Exception:  # noqa: BLE001
+        return False, "screenshot unreadable"
+    if size < min_bytes:
+        return False, f"render appears blank ({size} B) — app did not paint a visible band in time"
+    final = shot.get("final_url") or ""
+    if _LOGIN_URL_RE.search(final):
+        return False, "browser render landed on the login page (not an authenticated view)"
+    return True, "ok"
+
+
 def _method_label(method: str | None) -> str:
     return {
         "capture": "browser capture",
@@ -190,7 +221,7 @@ def _tile(m: dict) -> str:
     err_html = f'<div class="err">{_esc(err)}</div>' if err else ""
 
     shot = m.get("shot") or {}
-    data_uri = embed_png(shot.get("path"))
+    data_uri = embed_png(shot.get("path")) if shot else None
     if data_uri:
         cap_bits = []
         if shot.get("http_status") is not None:
@@ -206,9 +237,29 @@ def _tile(m: dict) -> str:
             f'<div class="bandcap">{cap or "proof-of-login"} '
             f'<span class="expand">⤢ click to expand</span></div>'
         )
+    elif status == "ok":
+        # Authenticated, but no usable browser band (a token/API app has no browsable logged-in UI,
+        # or the SPA did not paint). Show the honest textual proof: the validity probe result.
+        proof = m.get("proof") or {}
+        lines = []
+        if proof.get("validity_url"):
+            lines.append(f"validity probe <code>{_esc(proof.get('validity_url'))}</code>")
+        hs = proof.get("http_status")
+        if hs is None:
+            hs = (m.get("session") or {}).get("login_status")
+        if hs is not None:
+            lines.append(f"returned <code>HTTP {_esc(hs)}</code>")
+        if proof.get("marker"):
+            lines.append(f"marker <code>{_esc(proof.get('marker'))}</code> matched")
+        detail = " · ".join(lines) if lines else "login validated by the auth probe"
+        why = _esc(proof.get("note") or "")
+        note_html = f'<div class="pnote">{why}</div>' if why else ""
+        thumb = (f'<div class="proofcard"><div class="ok">✓ authenticated — token accepted</div>'
+                 f'<div class="pdetail">{detail}</div>{note_html}</div>')
+    elif status == "skipped":
+        thumb = '<div class="noband">no login — unauthenticated target (by design)</div>'
     else:
-        why = _esc((shot.get("error") if shot else None) or "no login screenshot for this target")
-        thumb = f'<div class="noband">{why}</div>'
+        thumb = '<div class="noband">login did not succeed — no proof image</div>'
 
     return (
         f'<article class="tile" style="--accent:{color}">'
@@ -285,6 +336,10 @@ def render_sweep_html(members: list, *, suite_name: str = "", generated_at: str 
   .bandcap .expand {{ white-space:nowrap; color:#2563eb; font-weight:600; }}
   .noband {{ color:var(--muted); font-size:12.5px; font-style:italic; padding:26px 14px;
     text-align:center; }}
+  .proofcard {{ padding:16px 15px; }}
+  .proofcard .ok {{ color:#1a9e68; font-weight:700; font-size:13.5px; margin-bottom:5px; }}
+  .proofcard .pdetail {{ color:var(--muted); font-size:12.5px; line-height:1.6; word-break:break-all; }}
+  .proofcard .pnote {{ color:#8a5a00; font-size:12px; margin-top:7px; word-break:break-word; }}
   .meta {{ padding:11px 15px 15px; }}
   .meta .target {{ font-size:14px; word-break:break-all; }}
   .meta .method {{ color:var(--muted); font-size:12.5px; margin-top:3px; }}

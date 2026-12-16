@@ -993,20 +993,33 @@ def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, 
             sess_obj = Session.load(session_path)
         except Exception:  # noqa: BLE001
             sess_obj = None
+        method = _auth_method_label(cfg["auth"])
+        # Always record a textual proof from the validity probe (works for every auth type).
+        proof = {"validity_url": meta.get("validity_url"), "http_status": meta.get("login_status"),
+                 "marker": meta.get("validity_marker")}
         shot = None
-        if do_shot and sess_obj is not None:
-            # Render the app's authenticated LANDING (the target root is a UI page for both auth
-            # types), not the validity probe — a token-API validity URL is a JSON endpoint that a
-            # browser renders blank. The capture then crops to the logged-in top-chrome band.
-            shot_url = cfg["target"]
+        if do_shot and sess_obj is not None and method == "capture":
+            # Only a real BROWSER session (capture) can render a logged-in UI to screenshot. A
+            # token/API app (mint) has no browsable logged-in page — a browser navigation hits the
+            # login page or 404, and rendering its authenticated API response would expose PHI — so
+            # those are proven textually by the validity probe instead.
+            shot_url = cfg["target"]      # the app's authenticated landing (a UI page for capture apps)
             shot_path = os.path.splitext(cfg["output"])[0] + ".authshot.png" \
                 if cfg["output"].lower().endswith(".json") else cfg["output"] + ".authshot.png"
             console.print(f"[dim]proof-of-login screenshot → {shot_path}[/dim]")
-            shot = authsweep.capture_auth_proof(sess_obj, shot_url, shot_path)
-            if shot.get("error"):
-                console.print(f"[dim]  (screenshot note: {shot['error']})[/dim]")
+            raw = authsweep.capture_auth_proof(sess_obj, shot_url, shot_path)
+            ok, why = authsweep.usable_shot(raw)
+            if ok:
+                shot = raw
+            else:
+                # Not a usable logged-in band (blank / landed on login). Don't embed a misleading
+                # image — fall back to the textual validity proof and say why.
+                proof["note"] = f"no browser proof image: {why}"
+                console.print(f"[dim]  (no proof image: {why})[/dim]")
+        elif do_shot and method != "capture":
+            proof["note"] = "token/API app — authenticated via the validity probe (no browsable UI)"
         member = {
-            "name": name, "target": cfg["target"], "method": _auth_method_label(cfg["auth"]),
+            "name": name, "target": cfg["target"], "method": method,
             "status": "ok", "error": None, "duration_s": round(duration_s, 2),
             "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
             "session": {
@@ -1016,6 +1029,7 @@ def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, 
                 "mode": meta.get("mode"),
                 "login_status": meta.get("login_status"),
             },
+            "proof": proof,
             "shot": shot,
         }
         authsweep.write_member_result(cfg["output"], member)

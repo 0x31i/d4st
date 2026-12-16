@@ -94,7 +94,7 @@ def test_render_contains_all_status_labels(tmp_path):
     # failed/fallback members show their login error and a no-screenshot note
     assert "login 500" in html
     assert "timeout" in html
-    assert "no login screenshot for this target" in html
+    assert "login did not succeed" in html
 
 
 def test_render_escapes_html_injection():
@@ -140,6 +140,40 @@ def test_render_is_tiled_gallery_with_lightbox(tmp_path):
 
 
 # --------------------------------------------------------------------------- capture (browser-free)
+
+def test_usable_shot_rejects_blank_login_and_missing(tmp_path):
+    big = _write_png(str(tmp_path / "big.png"))
+    # pad the file so it clears the min-bytes blank threshold
+    with open(big, "ab") as fh:
+        fh.write(b"\x00" * 8000)
+    ok, _ = A.usable_shot({"path": big, "final_url": "https://x.test/home"})
+    assert ok
+    # near-blank (tiny) png
+    tiny = _write_png(str(tmp_path / "tiny.png"))
+    ok, why = A.usable_shot({"path": tiny, "final_url": "https://x.test/home"})
+    assert not ok and "blank" in why
+    # landed on a login page
+    ok, why = A.usable_shot({"path": big, "final_url": "https://x.test/account/login"})
+    assert not ok and "login" in why
+    # no shot at all
+    ok, why = A.usable_shot(None)
+    assert not ok
+
+
+def test_render_proof_card_when_no_image_for_authed(tmp_path):
+    # an authenticated member with no usable screenshot (a token/API app) shows a text proof card
+    m = {"name": "lens", "target": "https://svc.test", "method": "mint", "status": "ok",
+         "session": {"headers": 1, "login_status": 202},
+         "proof": {"validity_url": "https://svc.test/api/probe", "http_status": 202,
+                   "note": "token/API app — authenticated via the validity probe (no browsable UI)"},
+         "shot": None}
+    html = A.render_sweep_html([m])
+    assert "authenticated — token accepted" in html
+    assert "HTTP 202" in html
+    assert "api/probe" in html
+    assert "no browsable UI" in html
+    assert "AUTHENTICATED" in html  # still a green verdict
+
 
 def test_capture_auth_proof_never_raises_without_browser(tmp_path):
     class _FakeSession:
