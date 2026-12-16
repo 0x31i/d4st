@@ -133,3 +133,80 @@ def test_plain_path_unchanged_via_cli(tmp_path):
     produced = out.read_text(encoding="utf-8")
     expected = build_report(r, target="", meta={}, concise=False)
     assert produced == expected
+
+
+def _write_two(tmp_path):
+    a = tmp_path / "a.json"; a.write_text(json.dumps(_r1()), encoding="utf-8")
+    b = tmp_path / "b.json"; b.write_text(json.dumps(_r2()), encoding="utf-8")
+    return a, b
+
+
+def test_combine_stamps_filename_by_default(tmp_path):
+    """A combined client deliverable auto-stamps the run time into the filename."""
+    import re
+    from click.testing import CliRunner
+    from d4st.cli import main
+    a, b = _write_two(tmp_path)
+    res = CliRunner().invoke(main, ["report", str(a), str(b), "--combine",
+                                    "-o", str(tmp_path / "REPORT.html")])
+    assert res.exit_code == 0, res.output
+    # The un-stamped name must NOT exist; a stamped sibling must.
+    assert not (tmp_path / "REPORT.html").exists()
+    stamped = list(tmp_path.glob("REPORT-*.html"))
+    assert len(stamped) == 1, [p.name for p in tmp_path.iterdir()]
+    assert re.fullmatch(r"REPORT-\d{8}-\d{6}\.html", stamped[0].name), stamped[0].name
+
+
+def test_no_timestamp_opt_out(tmp_path):
+    """--no-timestamp keeps the exact filename even when combining."""
+    from click.testing import CliRunner
+    from d4st.cli import main
+    a, b = _write_two(tmp_path)
+    res = CliRunner().invoke(main, ["report", str(a), str(b), "--combine", "--no-timestamp",
+                                    "-o", str(tmp_path / "REPORT.html")])
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "REPORT.html").exists()
+    assert not list(tmp_path.glob("REPORT-*.html"))
+
+
+def test_timestamp_applies_to_all_formats(tmp_path):
+    """The same run stamp lands on every emitted format so a deliverable set stays together."""
+    import re
+    from click.testing import CliRunner
+    from d4st.cli import main
+    a, b = _write_two(tmp_path)
+    res = CliRunner().invoke(main, ["report", str(a), str(b), "--combine",
+                                    "--format", "html,xlsx", "-o", str(tmp_path / "SET.html")])
+    assert res.exit_code == 0, res.output
+    htmls = list(tmp_path.glob("SET-*.html"))
+    xlsxs = list(tmp_path.glob("SET-*.xlsx"))
+    assert len(htmls) == 1 and len(xlsxs) == 1, [p.name for p in tmp_path.iterdir()]
+    # same stamp on both
+    sh = re.search(r"SET-(\d{8}-\d{6})\.html", htmls[0].name).group(1)
+    sx = re.search(r"SET-(\d{8}-\d{6})\.xlsx", xlsxs[0].name).group(1)
+    assert sh == sx
+
+
+def test_single_source_unstamped_by_default(tmp_path):
+    """A single raw report keeps its exact name (no stamp) unless --timestamp is passed."""
+    from click.testing import CliRunner
+    from d4st.cli import main
+    src = tmp_path / "scan.json"; src.write_text(json.dumps(_r1()), encoding="utf-8")
+    res = CliRunner().invoke(main, ["report", str(src), "-o", str(tmp_path / "one.html")])
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "one.html").exists()
+    assert not list(tmp_path.glob("one-*.html"))
+
+
+def test_timestamp_opt_in_single_source(tmp_path):
+    """--timestamp stamps even a single-source report."""
+    import re
+    from click.testing import CliRunner
+    from d4st.cli import main
+    src = tmp_path / "scan.json"; src.write_text(json.dumps(_r1()), encoding="utf-8")
+    res = CliRunner().invoke(main, ["report", str(src), "--timestamp",
+                                    "-o", str(tmp_path / "one.html")])
+    assert res.exit_code == 0, res.output
+    assert not (tmp_path / "one.html").exists()
+    stamped = list(tmp_path.glob("one-*.html"))
+    assert len(stamped) == 1 and re.fullmatch(r"one-\d{8}-\d{6}\.html", stamped[0].name)

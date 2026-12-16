@@ -1556,11 +1556,15 @@ def update(status: bool, components: tuple) -> None:
               help="Report format(s): comma list of html,xlsx,csv,pdf,burp (or 'all'). 'burp' "
                    "writes Burp Suite XML for import onto ASM-NG's BURP page. Default 'auto' "
                    "= infer from the --out extension (.xml -> burp). Files share the --out basename.")
+@click.option("--timestamp/--no-timestamp", "timestamp", default=None,
+              help="Stamp the run time (UTC, YYYYMMDD-HHMMSS) into the output filename so every "
+                   "report is uniquely named and self-dating. Default: on when combining a "
+                   "client deliverable, off for a single raw report.")
 @click.option("--open", "open_it", is_flag=True, default=False, help="Open the report after writing.")
 def report(sources: tuple, out: str, target: str, client: str | None, scope: str | None,
            window: str | None, prepared_by: str | None, ref: str | None, logo: str | None,
            when: str | None, from_db: bool, combine: bool, style: str, concise: bool,
-           fmt: str, open_it: bool) -> None:
+           fmt: str, timestamp: bool | None, open_it: bool) -> None:
     """Render a client-grade report from one scan result JSON, or COMBINE several into one
     deliverable. One source + plain style is the light print/PDF report (cover, exec summary,
     scope & methodology, findings index, MAX-DETAIL findings, appendix). Multiple sources (or
@@ -1599,6 +1603,16 @@ def report(sources: tuple, out: str, target: str, client: str | None, scope: str
         export_result = results[0]
     n = len(export_result.get("findings", []))
     base = os.path.splitext(out)[0]
+
+    # Stamp the run time into the filename so every deliverable is uniquely named and
+    # self-dating (no silent overwrite, instantly auditable). On by default when combining a
+    # client deliverable; off for a single raw report. --timestamp / --no-timestamp override.
+    stamp_on = do_combine if timestamp is None else timestamp
+    run_stamp = None
+    if stamp_on:
+        import datetime as _dt
+        run_stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+        base = f"{base}-{run_stamp}"
     if fmt.strip().lower() == "auto":
         fmts = ["pdf"] if out.lower().endswith(".pdf") else \
                ["csv"] if out.lower().endswith(".csv") else \
@@ -1645,7 +1659,8 @@ def report(sources: tuple, out: str, target: str, client: str | None, scope: str
             continue
         written.append(p)
     console.print(f"[green]report[/green] -> {', '.join(written)}  ({n} findings"
-                  f"{', concise' if concise else ''})")
+                  f"{', concise' if concise else ''}"
+                  f"{f', run {run_stamp} UTC' if run_stamp else ''})")
     if open_it and written:
         import webbrowser
         webbrowser.open(f"file://{os.path.abspath(written[0])}")
