@@ -135,8 +135,8 @@ def launch(workflow: str, target: str, session_path: str | None,
     # OpenAPI/Swagger discovery: for an API-only app (Flutter/CanvasKit, headless API) the crawler
     # reaches ~1 URL and JS-mining finds little — the spec IS the sitemap. Probe conventional spec
     # paths and, if found, seed every documented endpoint so detectors cover the real API surface.
-    # This is the depth an `engagement` scan already gets; `launch` was missing it (why servicestage/
-    # lensstage stayed shallow). Best-effort, never fatal.
+    # This is the depth an `engagement` scan already gets; `launch` was missing it (why some
+    # API-only hosts stayed shallow). Best-effort, never fatal.
     if session is not None and not dry_run:
         try:
             from .auth.session import Session
@@ -959,17 +959,8 @@ def _ensure_session(auth: dict, target: str) -> str:
     return sess_path
 
 
-@main.command()
-@click.argument("config_path", type=click.Path(exists=True))
-@click.option("--preflight-only", is_flag=True, default=False,
-              help="Resolve config + capture session + print the readiness checklist, then stop.")
-def run(config_path: str, preflight_only: bool) -> None:
-    """Run a full engagement from a single engagement.yaml — the easy button for a new target.
-
-    Auto-captures the session from the declared auth profile+creds, exports every D4ST_* tuning knob
-    from the config (no hand-set env vars), wires the second account for the BOLA matrix if present,
-    then scans. `d4st run --preflight-only` stops after the readiness check.
-    """
+def _run_one_config(config_path: str, preflight_only: bool) -> None:
+    """Run a single engagement config in-process (the original `d4st run` path)."""
     from . import engagement_config as ec
 
     cfg = ec.load(config_path)
@@ -995,15 +986,177 @@ def run(config_path: str, preflight_only: bool) -> None:
                         profile=cfg["profile"], out_path=cfg["output"])
 
 
-@main.command("init-config")
-@click.option("--out", "-o", default="engagement.yaml", help="Where to write the template.")
-def init_config(out: str) -> None:
-    """Write a commented engagement.yaml template to fill in for a new target."""
+def _job_log_path(job: dict) -> str:
+    """Where a subprocess job writes its combined log (next to its output JSON, else cwd)."""
     from . import engagement_config as ec
+    out = None
+    if job["kind"] == "config":
+        try:
+            out = ec.load(job["path"]).get("output")
+        except Exception:  # noqa: BLE001
+            out = None
+    else:
+        out = job.get("output")
+    log_dir = os.path.dirname(os.path.abspath(out)) if out else os.getcwd()
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except Exception:  # noqa: BLE001
+        log_dir = os.getcwd()
+    return os.path.join(log_dir, f"{job['name']}.run.log")
+
+
+def _job_argv(job: dict, preflight_only: bool) -> list:
+    """Build the `python -m d4st ...` argv for one suite/variadic member (isolated subprocess)."""
+    import sys
+    base = [sys.executable, "-m", "d4st"]
+    if job["kind"] == "unauth":
+        argv = base + ["unauth", job["url"], "--profile", job.get("profile") or "safe-deep", "--no-report"]
+        if job.get("output"):
+            argv += ["-o", job["output"]]
+        return argv
+    argv = base + ["run", job["path"]]
+    if preflight_only:
+        argv += ["--preflight-only"]
+    return argv
+
+
+def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: str) -> None:
+    """Run a set of members as isolated subprocesses, bounded to `concurrency`, then summarize.
+
+    concurrency == 1 streams each member's output live; > 1 redirects each to a per-member
+    log file (so parallel output does not interleave) and prints a start/finish line.
+    """
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    # unauth members have no session to capture — nothing to preflight.
+    runnable = []
+    skipped = []
+    for j in jobs:
+        if preflight_only and j["kind"] == "unauth":
+            skipped.append(j)
+        else:
+            runnable.append(j)
+
+    console.print(f"[bold]suite[/bold] {suite_name} — {len(runnable)} member(s), "
+                  f"concurrency {concurrency}{' [preflight-only]' if preflight_only else ''}")
+    for j in skipped:
+        console.print(f"  [dim]{j['name']}: unauth target, no auth to preflight — skipped[/dim]")
+
+    results: dict[str, int] = {}
+
+    def _one(job: dict) -> tuple:
+        argv = _job_argv(job, preflight_only)
+        if concurrency == 1:
+            console.print(f"[cyan]▶ {job['name']}[/cyan] [dim]({' '.join(argv[2:])})[/dim]")
+            rc = subprocess.run(argv).returncode
+            return job["name"], rc, None
+        log_path = _job_log_path(job)
+        console.print(f"[cyan]▶ start {job['name']}[/cyan] [dim]→ {log_path}[/dim]")
+        with open(log_path, "w", encoding="utf-8") as lf:
+            rc = subprocess.run(argv, stdout=lf, stderr=subprocess.STDOUT).returncode
+        tag = "[green]done[/green]" if rc == 0 else f"[red]FAILED rc={rc}[/red]"
+        console.print(f"  {tag} {job['name']} [dim]({log_path})[/dim]")
+        return job["name"], rc, log_path
+
+    if concurrency == 1:
+        for job in runnable:
+            name, rc, _ = _one(job)
+            results[name] = rc
+    else:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futs = {pool.submit(_one, job): job for job in runnable}
+            for fut in as_completed(futs):
+                name, rc, _ = fut.result()
+                results[name] = rc
+
+    table = Table(title=f"suite {suite_name} — results", show_lines=False)
+    table.add_column("member")
+    table.add_column("result")
+    ok = 0
+    for job in jobs:
+        n = job["name"]
+        if job in skipped:
+            table.add_row(n, "[dim]skipped (unauth preflight)[/dim]")
+            continue
+        rc = results.get(n)
+        if rc == 0:
+            table.add_row(n, "[green]OK[/green]")
+            ok += 1
+        else:
+            table.add_row(n, f"[red]FAILED (rc={rc})[/red]")
+    console.print(table)
+
+    failed = [n for n, rc in results.items() if rc != 0]
+    if failed:
+        console.print(f"[red]{len(failed)} member(s) failed:[/red] {', '.join(failed)}")
+        raise SystemExit(1)
+    console.print(f"[green]suite complete[/green] — {ok}/{len(runnable)} member(s) OK")
+
+
+@main.command()
+@click.argument("config_paths", nargs=-1, required=True, type=click.Path(exists=True))
+@click.option("--preflight-only", is_flag=True, default=False,
+              help="Resolve config + capture session + print the readiness checklist, then stop.")
+@click.option("--concurrency", "-j", default=None, type=int,
+              help="Run this many members at once (suites / multiple configs). "
+                   "Overrides a suite's own concurrency. Default 1 (sequential).")
+def run(config_paths: tuple, preflight_only: bool, concurrency: int | None) -> None:
+    """Run an engagement from a config, or a whole environment from a suite file.
+
+    One app (unchanged):   d4st run app.yaml
+    Several at once:        d4st run app1.yaml app2.yaml app3.yaml
+    A whole environment:    d4st run prod.yaml        (a suite file listing its members)
+
+    A single plain config runs in-process exactly as before (live output, --preflight-only,
+    BOLA wiring). A suite file (one with a 'members:' list) or multiple configs run each member
+    as an isolated subprocess, bounded by --concurrency, so their D4ST_* environments never mix.
+    `d4st init-config --suite` writes a suite template.
+    """
+    from . import engagement_config as ec
+
+    # Classic single-config path: keep it exactly as it was.
+    if len(config_paths) == 1 and not ec.is_suite(config_paths[0]):
+        _run_one_config(config_paths[0], preflight_only)
+        return
+
+    # Expand suites + plain configs into one flat member list.
+    jobs: list = []
+    suite_conc: int | None = None
+    names = []
+    for p in config_paths:
+        if ec.is_suite(p):
+            s = ec.load_suite(p)
+            jobs.extend(s["members"])
+            if suite_conc is None:
+                suite_conc = s["concurrency"]
+            names.append(s["name"])
+        else:
+            jobs.append({"kind": "config",
+                         "name": os.path.splitext(os.path.basename(p))[0],
+                         "path": os.path.abspath(p)})
+            names.append(os.path.splitext(os.path.basename(p))[0])
+
+    conc = concurrency if concurrency else (suite_conc or 1)
+    if conc < 1:
+        raise click.ClickException("--concurrency must be >= 1")
+    _run_jobs(jobs, conc, preflight_only, " + ".join(names))
+
+
+@main.command("init-config")
+@click.option("--out", "-o", default=None, help="Where to write the template.")
+@click.option("--suite", is_flag=True, default=False,
+              help="Write a suite template (groups several configs under one environment) "
+                   "instead of a single engagement config.")
+def init_config(out: str | None, suite: bool) -> None:
+    """Write a commented template to fill in: an engagement config, or (--suite) an environment suite."""
+    from . import engagement_config as ec
+    out = out or ("suite.yaml" if suite else "engagement.yaml")
     if os.path.exists(out):
         raise click.ClickException(f"{out} already exists — refusing to overwrite")
+    body = ec.SUITE_EXAMPLE if suite else ec.EXAMPLE
     with open(out, "w", encoding="utf-8") as fh:
-        fh.write(ec.EXAMPLE)
+        fh.write(body)
     console.print(f"[green]wrote[/green] {out} — edit it, then run: d4st run {out}")
 
 

@@ -181,3 +181,106 @@ report:
   client: "Example Health, Inc."
   ref: "External web app assessment"
 """
+
+
+# --- suites -----------------------------------------------------------------
+# A suite file groups several engagement configs under one umbrella (e.g. a whole
+# "prod" or "staging" environment) so an operator runs the entire set with one
+# command:  d4st run prod.yaml
+#
+# Each member is run as an ISOLATED subprocess (see cli.run), so members never
+# share the D4ST_* environment apply_env mutates. A member is either a path to an
+# engagement config or an unauthenticated target.
+
+def is_suite(path: str) -> bool:
+    """True if the YAML at path is a suite (declares a 'members' list)."""
+    import yaml
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(raw, dict) and isinstance(raw.get("members"), list)
+
+
+def load_suite(path: str) -> dict:
+    """Load + validate a suite YAML. Returns {name, concurrency, members[], _dir}.
+
+    members[] is a normalized job list; each job is one of:
+      {"kind": "config", "name": str, "path": abs-path}
+      {"kind": "unauth", "name": str, "url": str, "profile": str, "output": str|None}
+    Member config paths are resolved relative to the suite file's directory.
+    """
+    import os
+    import yaml
+    from urllib.parse import urlsplit
+
+    if not os.path.exists(path):
+        raise ConfigError(f"suite config not found: {path}")
+    with open(path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh) or {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("members"), list):
+        raise ConfigError("suite config must be a mapping with a 'members' list")
+
+    base_dir = os.path.dirname(os.path.abspath(path))
+
+    def _abs(p: str) -> str:
+        return p if os.path.isabs(p) else os.path.normpath(os.path.join(base_dir, p))
+
+    jobs = []
+    for i, m in enumerate(raw["members"], 1):
+        if isinstance(m, str):                       # bare path -> engagement config
+            m = {"config": m}
+        if not isinstance(m, dict):
+            raise ConfigError(f"suite member #{i} must be a path string or a mapping")
+        if m.get("unauth"):
+            url = str(m["unauth"]).strip()
+            host = urlsplit(url if "://" in url else "https://" + url).hostname or f"member{i}"
+            jobs.append({
+                "kind": "unauth",
+                "name": str(m.get("name") or host),
+                "url": url,
+                "profile": str(m.get("profile") or "safe-deep"),
+                "output": _abs(m["output"]) if m.get("output") else None,
+            })
+        elif m.get("config"):
+            cfgp = _abs(str(m["config"]))
+            if not os.path.exists(cfgp):
+                raise ConfigError(f"suite member #{i} config not found: {cfgp}")
+            name = str(m.get("name") or os.path.splitext(os.path.basename(cfgp))[0])
+            jobs.append({"kind": "config", "name": name, "path": cfgp})
+        else:
+            raise ConfigError(f"suite member #{i} needs a 'config' path or an 'unauth' URL")
+
+    if not jobs:
+        raise ConfigError("suite config has no members")
+
+    conc = raw.get("concurrency")
+    conc = 1 if conc is None else int(conc)
+    if conc < 1:
+        raise ConfigError("suite 'concurrency' must be >= 1")
+
+    return {
+        "name": str(raw.get("suite") or raw.get("name") or os.path.basename(path)),
+        "concurrency": conc,
+        "members": jobs,
+        "_dir": base_dir,
+    }
+
+
+SUITE_EXAMPLE = """\
+# d4st suite — one umbrella for a whole environment. Run the entire set with:
+#   d4st run prod.yaml
+# Each member runs as an isolated subprocess (its own D4ST_* env), so members
+# never contaminate each other. Member paths are relative to THIS file.
+suite: "Example Production"
+concurrency: 3                 # how many members to run at once (default 1 = sequential)
+members:
+  - app-ehr.yaml               # bare path = an engagement config (authenticated app)
+  - app-portal.yaml
+  - config: app-api.yaml       # explicit form (same thing)
+    name: api                  # optional label for logs + the summary table
+  - unauth: https://public.example.com   # an unauthenticated target (no config, no login)
+    profile: safe-deep
+    output: results/public.json
+"""
