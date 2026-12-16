@@ -895,6 +895,7 @@ def _ensure_session(auth: dict, target: str) -> str:
     from urllib.parse import urlsplit
 
     from .auth.capture import capture_interactive, capture_scripted
+    from .auth.minter import mint_token
     from .auth.profile import load_profile
     from .auth.session import Session
     from .auth.validity import is_valid
@@ -917,12 +918,41 @@ def _ensure_session(auth: dict, target: str) -> str:
         raise click.ClickException(f"no valid session at {sess_path} and no auth.profile to capture one")
     prof = load_profile(auth["profile"])
     from .art import phase
-    phase("LOGIN", "capturing a real browser session", "session")
-    console.print(f"[cyan]capturing session[/cyan] via {auth['profile']} → {sess_path}")
-    if auth.get("interactive"):
-        s = capture_interactive(prof, base)
+
+    # auth behavior knobs from the engagement config (sane defaults preserve prior behavior)
+    method = str(auth.get("method") or "auto").lower()
+    timeout_ms = int(auth.get("capture_timeout_ms") or 30000)
+    # token-API profiles (spa-token-api: a login XHR, no DOM form) must be minted, not browser-captured.
+    has_auth_api = bool(getattr(prof, "auth_api", None) and prof.auth_api.get("url"))
+    use_mint = method == "mint" or (method == "auto" and has_auth_api)
+
+    # optional prewarm for cold-start SPAs: wake the origin, then settle, before the login capture.
+    if auth.get("prewarm") and not use_mint:
+        warm = int(auth.get("warm_seconds") or 60)
+        origin = f"{urlsplit(base).scheme}://{urlsplit(base).netloc}"
+        try:
+            import httpx
+            httpx.get(origin, verify=False, follow_redirects=True,
+                      timeout=min(90.0, timeout_ms / 1000.0))
+        except Exception:  # noqa: BLE001
+            pass
+        import time as _time
+        console.print(f"[dim]prewarm settle {warm}s (cold-start SPA)[/dim]")
+        _time.sleep(warm)
+
+    if use_mint:
+        phase("LOGIN", "minting a token session (login API replay)", "session")
+        console.print(f"[cyan]minting session[/cyan] via {auth['profile']} → {sess_path}")
+        s = mint_token(prof, base, username=auth.get("username"), password=auth.get("password"),
+                       timeout_ms=timeout_ms)
     else:
-        s = capture_scripted(prof, base, username=auth.get("username"), password=auth.get("password"))
+        phase("LOGIN", "capturing a real browser session", "session")
+        console.print(f"[cyan]capturing session[/cyan] via {auth['profile']} → {sess_path}")
+        if auth.get("interactive"):
+            s = capture_interactive(prof, base)
+        else:
+            s = capture_scripted(prof, base, username=auth.get("username"), password=auth.get("password"),
+                                 timeout_ms=timeout_ms)
     os.makedirs(os.path.dirname(sess_path) or ".", exist_ok=True)
     s.save(sess_path)
     console.print(f"[green]captured[/green] {s.summary()}")

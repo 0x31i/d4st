@@ -79,6 +79,10 @@ def _resolve_auth(a: dict, slug: str) -> dict:
         "session": a.get("session") or f"sessions/{slug}.json",
         "reuse_if_fresh": bool(a.get("reuse_if_fresh", True)),
         "interactive": bool(a.get("interactive", False)),
+        "method": (a.get("method") or "auto"),              # auto | capture | mint
+        "capture_timeout_ms": a.get("capture_timeout_ms"),  # login capture/mint timeout (ms); 30000 downstream default
+        "prewarm": bool(a.get("prewarm", False)),           # cold-start SPA: GET origin + settle before capture
+        "warm_seconds": a.get("warm_seconds"),              # settle seconds when prewarm (60 downstream default)
         "second": None,
     }
     sec = a.get("second")
@@ -154,6 +158,10 @@ auth:
   password_env: EXAMPLE_PASS               # or: password: ...
   session: sessions/example.json           # where the captured session is stored
   reuse_if_fresh: true                     # skip re-capture if the stored session is still valid
+  method: auto                             # auto | capture (browser login) | mint (replay login API, DOM-free)
+  capture_timeout_ms: 30000                # login capture/mint timeout; raise for slow/cold-start logins (e.g. 180000)
+  prewarm: false                           # true: GET the origin + settle before a cold-start SPA login
+  warm_seconds: 60                         # settle seconds when prewarm is true
   # second account unlocks the two-account horizontal BOLA/IDOR matrix:
   # second:
   #   username_env: EXAMPLE_USER_B
