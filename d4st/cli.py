@@ -961,6 +961,7 @@ def _ensure_session(auth: dict, target: str) -> str:
 
 def _run_one_config(config_path: str, preflight_only: bool) -> None:
     """Run a single engagement config in-process (the original `d4st run` path)."""
+    from . import diagnostics as diag
     from . import engagement_config as ec
 
     cfg = ec.load(config_path)
@@ -973,10 +974,14 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
     try:
         session_path = _ensure_session(cfg["auth"], cfg["target"])
     except Exception as exc:  # noqa: BLE001 - login failed: abort, or fall back to unauth per config
+        # Loud callout + a durable diagnostic bundle (so the failure can be diagnosed later).
+        console.print(f"[bold red]AUTH FAILED[/bold red] for {cfg['target']}: {exc}")
+        dp = diag.write_diag(cfg["output"], phase="auth", exc=exc, config=cfg,
+                             config_path=config_path, target=cfg["target"])
+        if dp:
+            console.print(f"[dim]diagnostics saved -> {dp}[/dim]")
         if cfg["auth"].get("on_fail") != "unauth":
             raise
-        # Loud, unmistakable callout — authentication did NOT work for this target.
-        console.print(f"[bold red]AUTH FAILED[/bold red] for {cfg['target']}: {exc}")
         if preflight_only:
             # Preflight verifies auth, so report the failure honestly (non-zero exit / FAILED row),
             # but make clear a full run will still scan the target unauthenticated.
@@ -1003,9 +1008,29 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
                       "Drop --preflight-only to scan.")
         return
 
-    # hand off to the existing, fully-wired engagement flow (JWT refresh, keeper, ingest all intact)
-    engagement.callback(target=cfg["target"], session_path=session_path, depth=cfg["depth"],
-                        profile=cfg["profile"], out_path=cfg["output"])
+    # hand off to the existing, fully-wired engagement flow (JWT refresh, keeper, ingest all intact).
+    # Any failure here (e.g. a post-login validity reject, a stage crash) drops a diagnostic bundle.
+    try:
+        engagement.callback(target=cfg["target"], session_path=session_path, depth=cfg["depth"],
+                            profile=cfg["profile"], out_path=cfg["output"])
+    except Exception as exc:  # noqa: BLE001 - capture diagnostics, then re-raise unchanged
+        dp = diag.write_diag(cfg["output"], phase="scan", exc=exc, config=cfg,
+                             config_path=config_path, target=cfg["target"],
+                             session_meta=_safe_session_meta(session_path))
+        if dp:
+            console.print(f"[bold red]SCAN ABORTED[/bold red] for {cfg['target']}: {exc}")
+            console.print(f"[dim]diagnostics saved -> {dp}[/dim]")
+        raise
+
+
+def _safe_session_meta(session_path: str):
+    """Best-effort read of a captured session's metadata (mode, login_status, validity_url, ...)
+    for a diagnostic bundle. Returns only the meta dict — never cookie/token values — or None."""
+    try:
+        from .auth.session import Session
+        return dict(Session.load(session_path).meta or {})
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _mark_unauth_fallback(out_path: str, target: str, reason: str) -> None:
@@ -1092,7 +1117,10 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
     log file (so parallel output does not interleave) and prints a start/finish line.
     """
     import subprocess
+    import time as _time
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    run_start = _time.time()  # only diagnostics written during THIS run are reported below
 
     # unauth members have no session to capture — nothing to preflight.
     runnable = []
@@ -1161,6 +1189,19 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
         console.print(f"[yellow]auth FAILED → scanned UNAUTHENTICATED for:[/yellow] "
                       f"{', '.join(fell_back)} [dim](flagged in each result JSON + the report)[/dim]")
 
+    # Consolidate: point at every diagnostic bundle written during this run, so a failure can be
+    # diagnosed from one place without having read the live output.
+    diags = []
+    for job in jobs:
+        dp = _member_diag_path(job, since=run_start)
+        if dp:
+            diags.append((job["name"], dp))
+    if diags:
+        console.print("[yellow]diagnostics written this run[/yellow] "
+                      "[dim](open to see config, env, session meta, error + hint):[/dim]")
+        for n, dp in diags:
+            console.print(f"  [dim]{n}:[/dim] {dp}")
+
     failed = [n for n, rc in results.items() if rc != 0]
     if failed:
         console.print(f"[red]{len(failed)} member(s) failed:[/red] {', '.join(failed)}")
@@ -1183,6 +1224,32 @@ def _member_auth_fell_back(job: dict) -> bool:
             return bool(_json.load(fh).get("auth_fallback"))
     except Exception:  # noqa: BLE001
         return False
+
+
+def _member_output(job: dict) -> str | None:
+    """The output JSON path a member writes (config members resolve it from their config)."""
+    if job.get("kind") == "unauth":
+        return job.get("output")
+    from . import engagement_config as ec
+    try:
+        return ec.load(job["path"]).get("output")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _member_diag_path(job: dict, *, since: float) -> str | None:
+    """The member's diagnostic bundle path if one was written at/after `since` (this run)."""
+    from . import diagnostics as diag
+    out = _member_output(job)
+    if not out:
+        return None
+    dp = diag.diag_path_for(out)
+    try:
+        if os.path.exists(dp) and os.path.getmtime(dp) >= since - 1:
+            return dp
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
 
 @main.command()
