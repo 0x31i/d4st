@@ -970,7 +970,29 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
     for k, v in applied.items():
         console.print(f"  [dim]{k}={v}[/dim]")
 
-    session_path = _ensure_session(cfg["auth"], cfg["target"])
+    try:
+        session_path = _ensure_session(cfg["auth"], cfg["target"])
+    except Exception as exc:  # noqa: BLE001 - login failed: abort, or fall back to unauth per config
+        if cfg["auth"].get("on_fail") != "unauth":
+            raise
+        # Loud, unmistakable callout — authentication did NOT work for this target.
+        console.print(f"[bold red]AUTH FAILED[/bold red] for {cfg['target']}: {exc}")
+        if preflight_only:
+            # Preflight verifies auth, so report the failure honestly (non-zero exit / FAILED row),
+            # but make clear a full run will still scan the target unauthenticated.
+            raise click.ClickException(
+                f"authentication failed for {cfg['target']} ({exc}); auth.on_fail=unauth is set, "
+                f"so a full run falls back to an UNAUTHENTICATED scan of this target") from exc
+        console.print(
+            f"[yellow]auth.on_fail=unauth[/yellow] -> falling back to an "
+            f"[bold]UNAUTHENTICATED[/bold] scan of {cfg['target']}. The report will flag this "
+            f"target as authentication-failed / scanned unauthenticated.")
+        unauth.callback(target=cfg["target"], depth=cfg["depth"], fast=False,
+                        profile=cfg["profile"], out_path=cfg["output"], want_report=False,
+                        do_enumerate=False, deep_enum=False, resolvers=())
+        _mark_unauth_fallback(cfg["output"], cfg["target"], str(exc))
+        return
+
     if cfg["auth"].get("second"):
         sb = _ensure_session(cfg["auth"]["second"], cfg["target"])
         os.environ["D4ST_AUTHZ_SESSION_B"] = os.path.abspath(sb)
@@ -984,6 +1006,49 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
     # hand off to the existing, fully-wired engagement flow (JWT refresh, keeper, ingest all intact)
     engagement.callback(target=cfg["target"], session_path=session_path, depth=cfg["depth"],
                         profile=cfg["profile"], out_path=cfg["output"])
+
+
+def _mark_unauth_fallback(out_path: str, target: str, reason: str) -> None:
+    """Stamp an unauth-fallback result so the deliverable cannot mistake it for an authenticated
+    scan: set a top-level flag and prepend a prominent Informational finding that spells out that
+    authentication failed and the target was scanned unauthenticated."""
+    import json as _json
+    try:
+        with open(out_path, encoding="utf-8") as fh:
+            result = _json.load(fh)
+    except Exception as exc:  # noqa: BLE001 - never let the marker step lose a completed scan
+        console.print(f"[yellow]could not stamp unauth-fallback marker on {out_path}[/yellow]: {exc}")
+        return
+    result["auth_fallback"] = True
+    result["auth_fallback_reason"] = reason
+    result.setdefault("target", target)
+    note = {
+        "id": "auth-fallback",
+        "category": "authentication",
+        "tool": "d4st",
+        "title": "Authentication failed - target was scanned UNAUTHENTICATED",
+        "severity": "Informational",
+        "verified": True,
+        "url": target,
+        "param": "",
+        "detection": "The configured login (auth.profile) could not establish a session on this run.",
+        "description": (
+            f"Authentication to {target} failed, so this target was scanned from an "
+            f"UNAUTHENTICATED (external-attacker) viewpoint only. The findings for this target "
+            f"reflect the unauthenticated surface; authenticated-only functionality was NOT "
+            f"exercised and may hide additional issues. Re-run with working credentials for full "
+            f"coverage. Login failure: {reason}"),
+        "impact": "Coverage gap - the authenticated attack surface was not assessed this run.",
+        "remediation": ("Repair the scan account or the login recipe (auth.profile), then re-run "
+                        "the authenticated scan of this target."),
+        "evidence": f"authentication failed: {reason}",
+    }
+    result["findings"] = [note] + list(result.get("findings") or [])
+    try:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            _json.dump(result, fh, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[yellow]could not re-write {out_path} with the fallback marker[/yellow]: {exc}")
 
 
 def _job_log_path(job: dict) -> str:
@@ -1081,17 +1146,43 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
             continue
         rc = results.get(n)
         if rc == 0:
-            table.add_row(n, "[green]OK[/green]")
+            if _member_auth_fell_back(job):
+                table.add_row(n, "[yellow]OK · UNAUTH FALLBACK (auth failed)[/yellow]")
+            else:
+                table.add_row(n, "[green]OK[/green]")
             ok += 1
         else:
             table.add_row(n, f"[red]FAILED (rc={rc})[/red]")
     console.print(table)
+
+    fell_back = [job["name"] for job in jobs if job not in skipped
+                 and results.get(job["name"]) == 0 and _member_auth_fell_back(job)]
+    if fell_back:
+        console.print(f"[yellow]auth FAILED → scanned UNAUTHENTICATED for:[/yellow] "
+                      f"{', '.join(fell_back)} [dim](flagged in each result JSON + the report)[/dim]")
 
     failed = [n for n, rc in results.items() if rc != 0]
     if failed:
         console.print(f"[red]{len(failed)} member(s) failed:[/red] {', '.join(failed)}")
         raise SystemExit(1)
     console.print(f"[green]suite complete[/green] — {ok}/{len(runnable)} member(s) OK")
+
+
+def _member_auth_fell_back(job: dict) -> bool:
+    """True if a completed config member fell back to an unauthenticated scan (result is stamped)."""
+    if job.get("kind") != "config":
+        return False
+    import json as _json
+
+    from . import engagement_config as ec
+    try:
+        out = ec.load(job["path"]).get("output")
+        if not out or not os.path.exists(out):
+            return False
+        with open(out, encoding="utf-8") as fh:
+            return bool(_json.load(fh).get("auth_fallback"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @main.command()
