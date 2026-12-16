@@ -175,7 +175,7 @@ _MULTI_SLD = frozenset({'co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'gob', 'o
 def _registrable_domain(host: str) -> str:
     """Best-effort registrable domain (eTLD+1) without a public-suffix list.
 
-    'www.bristolglobal.com' -> 'bristolglobal.com'; 'app.example.co.uk' ->
+    'www.shop.example.com' -> 'example.com'; 'app.example.co.uk' ->
     'example.co.uk'. Fail-safe by design: a host we cannot reduce is returned
     unchanged, and the ccTLD guard errs toward KEEPING more labels (a narrower
     scope), so a bad guess never widens scope past the host itself.
