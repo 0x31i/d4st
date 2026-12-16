@@ -4330,10 +4330,9 @@ def run_zap(target: str, cookie: str, out_dir: str, timeout: int = 2400,
                 if _rx.search(_zname):
                     n.category = _newcat
                     break
-            # bind THIS finding to ITS OWN instance (match by uri) so per-item data is accurate —
-            # the old code reused instances[0] for every row, losing per-endpoint request/response.
-            _insts = alert.get("instances") if isinstance(alert.get("instances"), list) else []
-            inst = next((i for i in _insts if i.get("uri") == n.url), (_insts[0] if _insts else {}))
+            # Use the instance this finding came from; several instances can share one URI.
+            inst = n.instance or {}
+            method = (inst.get("method") or "GET").upper()
             attack = str(inst.get("attack") or "")
             zev = str(inst.get("evidence") or "")
             desc = re.sub(r"<[^>]+>", " ", str(alert.get("desc", "") or "")).strip()[:500]
@@ -4349,7 +4348,7 @@ def run_zap(target: str, cookie: str, out_dir: str, timeout: int = 2400,
                 or f"finding basis: {desc}" or f"ZAP alert: {name}"
             ev_log = [{
                 "label": "ZAP active-scan instance" if attack else "ZAP finding — affected request/response",
-                "request": {"method": inst.get("method", "GET"),
+                "request": {"method": method,
                             "url": inst.get("uri") or n.url, "headers": {},
                             "body": (f"injected: {attack}" if attack else "")},
                 "response": {"status": None, "headers": {}, "elapsed_ms": None,
@@ -4361,6 +4360,7 @@ def run_zap(target: str, cookie: str, out_dir: str, timeout: int = 2400,
             conf = str(alert.get("confidence", ""))
             out.append(Finding(
                 tool="zap", category=n.category, url=n.url, param=n.param or inst.get("param"),
+                method=method,
                 evidence=(name + (f" — {desc}" if desc else ""))[:600],
                 evidence_log=ev_log, raw_output=raw, payload=attack[:400], verified=True,
                 detection="zap active scan",

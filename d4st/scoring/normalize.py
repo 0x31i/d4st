@@ -25,6 +25,7 @@ class NormFinding:
     severity: str = ""
     url: str = ""
     raw: dict = field(default_factory=dict)
+    instance: dict = field(default_factory=dict)  # exact zap instance; raw stays the parent
 
 
 def _first_param(url: str) -> str | None:
@@ -89,7 +90,7 @@ def normalize_zap(report) -> list[NormFinding]:
             out.append(NormFinding(
                 tool="zap", category=cat, endpoint=path_of(url) or None,
                 param=inst.get("param") or _first_param(url),
-                severity=f.get("severity", ""), url=url, raw=f,
+                severity=f.get("severity", ""), url=url, raw=f, instance=inst,
             ))
     return out
 
