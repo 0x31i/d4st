@@ -161,6 +161,8 @@ def capture(
     timeout: float = 30.0,
     policy: Optional[Policy] = None,
     ignore_https_errors: bool = True,
+    storage_state: Optional[dict] = None,
+    init_script: Optional[str] = None,
 ) -> ShotResult:
     """Capture a PNG of `url` rendered in headless Chromium and return a ShotResult.
 
@@ -197,6 +199,13 @@ def capture(
         timeout: per-operation timeout in seconds.
         policy: callable policy(method, url) -> bool | (ok, reason); checked before launch.
         ignore_https_errors: tolerate self-signed/invalid certs (bench default True).
+        storage_state: a Playwright storageState dict (cookies + per-origin localStorage) to seed
+            the context with — used to render an AUTHENTICATED page (e.g. proof-of-login). When set,
+            its cookies apply; any `cookies` passed are added on top. localStorage-backed SPAs come
+            back logged in because storageState carries their localStorage.
+        init_script: JS added to the context via add_init_script BEFORE navigation (runs on every
+            document). Use it to repopulate sessionStorage (which storageState cannot carry) so a
+            token-in-sessionStorage SPA renders authenticated.
 
     Returns:
         ShotResult with the PNG path, sha256 of the bytes, and UTC capture timestamp.
@@ -233,11 +242,19 @@ def capture(
                 viewport={"width": vw, "height": vh},
                 ignore_https_errors=ignore_https_errors,
                 extra_http_headers=(headers or None),
+                storage_state=(storage_state or None),
             )
             if cookies:
                 # Cookie dicts are already Playwright-shaped; inject before navigation so the
-                # authenticated render is served.
+                # authenticated render is served. (storage_state cookies, if any, are already in.)
                 context.add_cookies(cookies)
+            if init_script:
+                # Runs on every document before its scripts — repopulates sessionStorage so a
+                # token-in-sessionStorage SPA comes back authenticated. Never fatal.
+                try:
+                    context.add_init_script(init_script)
+                except Exception as exc:  # noqa: BLE001
+                    error_note = _append_note(error_note, f"init_script error: {exc}")
 
             # Per-request policy enforcement: when a policy hook is provided, consult it for EVERY
             # request the page makes — the top-level navigation AND every sub-request a script

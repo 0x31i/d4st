@@ -959,8 +959,93 @@ def _ensure_session(auth: dict, target: str) -> str:
     return sess_path
 
 
-def _run_one_config(config_path: str, preflight_only: bool) -> None:
-    """Run a single engagement config in-process (the original `d4st run` path)."""
+def _auth_method_label(auth: dict) -> str:
+    """The login method `_ensure_session` will use, for the sweep report (deterministic, no login).
+
+    Mirrors the `use_mint` decision: an explicit method wins; `auto` mints when the profile declares
+    a login XHR (token-API app), else browser-captures."""
+    method = str(auth.get("method") or "auto").lower()
+    if method in ("mint", "capture", "unauth"):
+        return method
+    try:
+        from .auth.profile import load_profile
+        prof = load_profile(auth["profile"])
+        has_api = bool(getattr(prof, "auth_api", None) and prof.auth_api.get("url"))
+        return "mint" if has_api else "capture"
+    except Exception:  # noqa: BLE001
+        return "auto"
+
+
+def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, *,
+                                duration_s: float, do_shot: bool) -> None:
+    """Record a successful preflight as a sweep sidecar, optionally with a proof-of-login screenshot.
+
+    Best-effort: a reporting sidecar must never break a preflight, so every step is guarded."""
+    import datetime as _dt
+
+    from . import authsweep
+    try:
+        from .auth.session import Session
+        name = os.path.splitext(os.path.basename(config_path))[0]
+        meta = _safe_session_meta(session_path) or {}
+        sess_obj = None
+        try:
+            sess_obj = Session.load(session_path)
+        except Exception:  # noqa: BLE001
+            sess_obj = None
+        shot = None
+        if do_shot and sess_obj is not None:
+            shot_url = meta.get("validity_url") or cfg["target"]
+            shot_path = os.path.splitext(cfg["output"])[0] + ".authshot.png" \
+                if cfg["output"].lower().endswith(".json") else cfg["output"] + ".authshot.png"
+            console.print(f"[dim]proof-of-login screenshot → {shot_path}[/dim]")
+            shot = authsweep.capture_auth_proof(sess_obj, shot_url, shot_path)
+            if shot.get("error"):
+                console.print(f"[dim]  (screenshot note: {shot['error']})[/dim]")
+        member = {
+            "name": name, "target": cfg["target"], "method": _auth_method_label(cfg["auth"]),
+            "status": "ok", "error": None, "duration_s": round(duration_s, 2),
+            "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "session": {
+                "cookies": len(sess_obj.cookies) if sess_obj else None,
+                "headers": len(sess_obj.headers) if sess_obj else None,
+                "validity_url": meta.get("validity_url"),
+                "mode": meta.get("mode"),
+                "login_status": meta.get("login_status"),
+            },
+            "shot": shot,
+        }
+        authsweep.write_member_result(cfg["output"], member)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[yellow]could not write sweep sidecar[/yellow]: {exc}")
+
+
+def _write_preflight_fail_sidecar(cfg: dict, config_path: str, *, reason: str, status: str) -> None:
+    """Record a failed preflight as a sweep sidecar (no session, no screenshot). Best-effort."""
+    import datetime as _dt
+
+    from . import authsweep
+    try:
+        member = {
+            "name": os.path.splitext(os.path.basename(config_path))[0],
+            "target": cfg["target"], "method": _auth_method_label(cfg["auth"]),
+            "status": status, "error": reason, "duration_s": None,
+            "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "session": {}, "shot": None,
+        }
+        authsweep.write_member_result(cfg["output"], member)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[yellow]could not write sweep sidecar[/yellow]: {exc}")
+
+
+def _run_one_config(config_path: str, preflight_only: bool, sweep_shot: bool = False) -> None:
+    """Run a single engagement config in-process (the original `d4st run` path).
+
+    `sweep_shot` (preflight only): record a sweep sidecar — and attempt a proof-of-login
+    screenshot — so `d4st run --preflight-only --sweep-report` can build a visual auth report.
+    """
+    import time as _time
+
     from . import diagnostics as diag
     from . import engagement_config as ec
 
@@ -971,6 +1056,7 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
     for k, v in applied.items():
         console.print(f"  [dim]{k}={v}[/dim]")
 
+    _auth_t0 = _time.time()
     try:
         session_path = _ensure_session(cfg["auth"], cfg["target"])
     except Exception as exc:  # noqa: BLE001 - login failed: abort, or fall back to unauth per config
@@ -981,10 +1067,14 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
         if dp:
             console.print(f"[dim]diagnostics saved -> {dp}[/dim]")
         if cfg["auth"].get("on_fail") != "unauth":
+            if sweep_shot:
+                _write_preflight_fail_sidecar(cfg, config_path, reason=str(exc), status="failed")
             raise
         if preflight_only:
             # Preflight verifies auth, so report the failure honestly (non-zero exit / FAILED row),
             # but make clear a full run will still scan the target unauthenticated.
+            if sweep_shot:
+                _write_preflight_fail_sidecar(cfg, config_path, reason=str(exc), status="fallback")
             raise click.ClickException(
                 f"authentication failed for {cfg['target']} ({exc}); auth.on_fail=unauth is set, "
                 f"so a full run falls back to an UNAUTHENTICATED scan of this target") from exc
@@ -1004,6 +1094,9 @@ def _run_one_config(config_path: str, preflight_only: bool) -> None:
         console.print(f"[green]two-account BOLA matrix armed[/green] (2nd session {sb})")
 
     if preflight_only:
+        if sweep_shot:
+            _write_preflight_ok_sidecar(cfg, config_path, session_path,
+                                        duration_s=_time.time() - _auth_t0, do_shot=True)
         console.print("[green]preflight OK[/green] — config resolved, session captured, env exported. "
                       "Drop --preflight-only to scan.")
         return
@@ -1095,7 +1188,7 @@ def _job_log_path(job: dict) -> str:
     return os.path.join(log_dir, f"{job['name']}.run.log")
 
 
-def _job_argv(job: dict, preflight_only: bool) -> list:
+def _job_argv(job: dict, preflight_only: bool, sweep_shot: bool = False) -> list:
     """Build the `python -m d4st ...` argv for one suite/variadic member (isolated subprocess)."""
     import sys
     base = [sys.executable, "-m", "d4st"]
@@ -1107,15 +1200,23 @@ def _job_argv(job: dict, preflight_only: bool) -> list:
     argv = base + ["run", job["path"]]
     if preflight_only:
         argv += ["--preflight-only"]
+        if sweep_shot:
+            # the member writes its own sweep sidecar + proof screenshot; the parent collects them
+            argv += ["--sweep-shot"]
     return argv
 
 
-def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: str) -> None:
+def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: str,
+              sweep_report: str | None = None) -> None:
     """Run a set of members as isolated subprocesses, bounded to `concurrency`, then summarize.
 
     concurrency == 1 streams each member's output live; > 1 redirects each to a per-member
     log file (so parallel output does not interleave) and prints a start/finish line.
+
+    `sweep_report` (preflight only): each member writes a sweep sidecar + proof-of-login screenshot;
+    after the run this assembles them into one self-contained HTML auth-sweep report.
     """
+    sweep_on = bool(sweep_report and preflight_only)
     import subprocess
     import time as _time
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1139,7 +1240,7 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
     results: dict[str, int] = {}
 
     def _one(job: dict) -> tuple:
-        argv = _job_argv(job, preflight_only)
+        argv = _job_argv(job, preflight_only, sweep_shot=sweep_on)
         if concurrency == 1:
             console.print(f"[cyan]▶ {job['name']}[/cyan] [dim]({' '.join(argv[2:])})[/dim]")
             rc = subprocess.run(argv).returncode
@@ -1202,11 +1303,77 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
         for n, dp in diags:
             console.print(f"  [dim]{n}:[/dim] {dp}")
 
+    # Assemble the visual auth-sweep report from the members' sidecars BEFORE any failure exit,
+    # so a sweep that had failures still produces the report that shows which apps failed.
+    if sweep_on:
+        _finalize_sweep_report(jobs, results, sweep_report, suite_name)
+
     failed = [n for n, rc in results.items() if rc != 0]
     if failed:
         console.print(f"[red]{len(failed)} member(s) failed:[/red] {', '.join(failed)}")
         raise SystemExit(1)
     console.print(f"[green]suite complete[/green] — {ok}/{len(runnable)} member(s) OK")
+
+
+def _resolve_sweep_path(sweep_report: str, jobs: list, suite_name: str) -> str:
+    """Resolve where the auth-sweep HTML goes: an explicit path, or an auto, timestamped name in
+    the members' results directory (falling back to cwd)."""
+    import datetime as _dt
+    if sweep_report and sweep_report != "AUTO":
+        return sweep_report
+    out_dir = None
+    for job in jobs:
+        o = _member_output(job)
+        if o:
+            out_dir = os.path.dirname(os.path.abspath(o))
+            break
+    out_dir = out_dir or os.getcwd()
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", suite_name).strip("-") or "sweep"
+    return os.path.join(out_dir, f"{safe}-authsweep-{stamp}.html")
+
+
+def _finalize_sweep_report(jobs: list, results: dict, sweep_report: str, suite_name: str) -> None:
+    """Collect each member's sweep sidecar and render one self-contained auth-sweep HTML."""
+    from . import authsweep
+    members = []
+    for job in jobs:
+        if job.get("kind") == "unauth":
+            members.append({
+                "name": job["name"], "target": job.get("url"), "method": "unauth",
+                "status": "skipped", "error": None, "session": {}, "shot": None,
+            })
+            continue
+        out = _member_output(job)
+        m = authsweep.read_member_result(out) if out else None
+        if m is None:
+            # no sidecar: the member crashed before writing one. Represent it honestly.
+            rc = results.get(job["name"])
+            m = {"name": job["name"], "target": None, "method": "—",
+                 "status": "failed", "error": f"no preflight result recorded (rc={rc})",
+                 "session": {}, "shot": None}
+        members.append(m)
+
+    try:
+        path = _resolve_sweep_path(sweep_report, jobs, suite_name)
+        html = authsweep.render_sweep_html(members, suite_name=suite_name)
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        shots = sum(1 for m in members if (m.get("shot") or {}).get("path"))
+        console.print(f"[green]auth-sweep report[/green] → {path} "
+                      f"[dim]({len(members)} member(s), {shots} proof screenshot(s))[/dim]")
+    except Exception as exc:  # noqa: BLE001 — reporting must never mask the preflight's own result
+        console.print(f"[yellow]could not write auth-sweep report[/yellow]: {exc}")
+
+
+def _finalize_single_sweep(config_path: str, sweep_report: str) -> None:
+    """Render a one-member auth-sweep report for a single-config preflight."""
+    name = os.path.splitext(os.path.basename(config_path))[0]
+    job = {"kind": "config", "name": name, "path": os.path.abspath(config_path)}
+    _finalize_sweep_report([job], {}, sweep_report, name)
 
 
 def _member_auth_fell_back(job: dict) -> bool:
@@ -1259,7 +1426,14 @@ def _member_diag_path(job: dict, *, since: float) -> str | None:
 @click.option("--concurrency", "-j", default=None, type=int,
               help="Run this many members at once (suites / multiple configs). "
                    "Overrides a suite's own concurrency. Default 1 (sequential).")
-def run(config_paths: tuple, preflight_only: bool, concurrency: int | None) -> None:
+@click.option("--sweep-report", is_flag=False, flag_value="AUTO", default=None,
+              help="With --preflight-only: build a self-contained HTML auth-sweep report "
+                   "(status + login method + proof-of-login screenshot per app). Bare flag "
+                   "auto-names it in the results dir; pass a path to choose the file.")
+@click.option("--sweep-shot", is_flag=True, default=False, hidden=True,
+              help="Internal: a suite member writes its own sweep sidecar + proof screenshot.")
+def run(config_paths: tuple, preflight_only: bool, concurrency: int | None,
+        sweep_report: str | None, sweep_shot: bool) -> None:
     """Run an engagement from a config, or a whole environment from a suite file.
 
     One app (unchanged):   d4st run app.yaml
@@ -1273,9 +1447,22 @@ def run(config_paths: tuple, preflight_only: bool, concurrency: int | None) -> N
     """
     from . import engagement_config as ec
 
+    if sweep_report and not preflight_only:
+        console.print("[yellow]--sweep-report is ignored without --preflight-only[/yellow] "
+                      "(it reports an authentication sweep, not a full scan).")
+        sweep_report = None
+    # This process renders the HTML report; a member subprocess only writes its sidecar + screenshot.
+    do_sweep_report = bool(sweep_report and preflight_only)
+    member_sidecar = bool(sweep_shot and preflight_only)
+
     # Classic single-config path: keep it exactly as it was.
     if len(config_paths) == 1 and not ec.is_suite(config_paths[0]):
-        _run_one_config(config_paths[0], preflight_only)
+        try:
+            _run_one_config(config_paths[0], preflight_only,
+                            sweep_shot=(do_sweep_report or member_sidecar))
+        finally:
+            if do_sweep_report:
+                _finalize_single_sweep(config_paths[0], sweep_report)
         return
 
     # Expand suites + plain configs into one flat member list.
@@ -1298,7 +1485,7 @@ def run(config_paths: tuple, preflight_only: bool, concurrency: int | None) -> N
     conc = concurrency if concurrency else (suite_conc or 1)
     if conc < 1:
         raise click.ClickException("--concurrency must be >= 1")
-    _run_jobs(jobs, conc, preflight_only, " + ".join(names))
+    _run_jobs(jobs, conc, preflight_only, " + ".join(names), sweep_report=sweep_report)
 
 
 @main.command("init-config")
