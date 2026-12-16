@@ -1531,7 +1531,7 @@ def update(status: bool, components: tuple) -> None:
 
 
 @main.command()
-@click.argument("source")
+@click.argument("sources", nargs=-1, required=True)
 @click.option("--out", "-o", default="d4st_report.html", help="Output HTML report path.")
 @click.option("--target", "-t", default="", help="Target URL/host label.")
 @click.option("--client", default=None, help="Client / organisation name (cover page).")
@@ -1542,7 +1542,13 @@ def update(status: bool, components: tuple) -> None:
 @click.option("--logo", default=None, help="Logo path or data-URI for the cover.")
 @click.option("--when", default=None, help="Report date string (cover/footer).")
 @click.option("--from-db", "from_db", is_flag=True, default=False,
-              help="Treat SOURCE as a scan id in the SQLite store instead of a JSON path.")
+              help="Treat each SOURCE as a scan id in the SQLite store instead of a JSON path.")
+@click.option("--combine", is_flag=True, default=False,
+              help="Merge the sources into one combined deliverable (implied when >1 source is "
+                   "given). Each finding keeps its source-app label for the by-application index.")
+@click.option("--style", type=click.Choice(["auto", "rich", "plain"]), default="auto",
+              help="HTML style: 'plain' = the light print/PDF report; 'rich' = the interactive "
+                   "aurora combined report; 'auto' = rich when combining, else plain.")
 @click.option("--concise", is_flag=True, default=False,
               help="Cap giant response bodies / raw output on medium/low/info findings "
                    "(critical & high keep full evidence).")
@@ -1551,29 +1557,47 @@ def update(status: bool, components: tuple) -> None:
                    "writes Burp Suite XML for import onto ASM-NG's BURP page. Default 'auto' "
                    "= infer from the --out extension (.xml -> burp). Files share the --out basename.")
 @click.option("--open", "open_it", is_flag=True, default=False, help="Open the report after writing.")
-def report(source: str, out: str, target: str, client: str | None, scope: str | None,
+def report(sources: tuple, out: str, target: str, client: str | None, scope: str | None,
            window: str | None, prepared_by: str | None, ref: str | None, logo: str | None,
-           when: str | None, from_db: bool, concise: bool, fmt: str, open_it: bool) -> None:
-    """Render a client-grade HTML report from a scan result JSON (or a store scan id with
-    --from-db). Light, print/PDF-ready (Cmd-P -> Save as PDF): cover page, executive summary,
-    scope & methodology, findings index, MAX-DETAIL findings with full request/response
-    evidence, and an appendix. No grade."""
+           when: str | None, from_db: bool, combine: bool, style: str, concise: bool,
+           fmt: str, open_it: bool) -> None:
+    """Render a client-grade report from one scan result JSON, or COMBINE several into one
+    deliverable. One source + plain style is the light print/PDF report (cover, exec summary,
+    scope & methodology, findings index, MAX-DETAIL findings, appendix). Multiple sources (or
+    --combine) merge into the rich interactive aurora report with a by-severity and
+    by-application index. Sources are JSON paths, or store scan ids with --from-db."""
     import json as _json
 
     from .report import build_report
+    results = []
     if from_db:
         from . import store
         con = store.connect()
-        result = store.reconstruct_result(con, source)
+        for s in sources:
+            r = store.reconstruct_result(con, s)
+            if r is None:
+                con.close()
+                raise click.ClickException(f"scan id '{s}' not found in the store")
+            results.append(r)
         con.close()
-        if result is None:
-            raise click.ClickException(f"scan id '{source}' not found in the store")
     else:
-        with open(source, encoding="utf-8") as fh:
-            result = _json.load(fh)
+        for s in sources:
+            with open(s, encoding="utf-8") as fh:
+                results.append(_json.load(fh))
+
+    do_combine = combine or len(results) > 1
+    rstyle = style if style != "auto" else ("rich" if do_combine else "plain")
+
     rmeta = {k: v for k, v in dict(client=client, scope=scope, window=window,
              prepared_by=prepared_by, ref=ref, logo=logo, when=when).items() if v is not None}
-    n = len(result.get("findings", []))
+
+    # The result fed to the tabular exports (xlsx/csv/burp): merged when combining, else the one.
+    if do_combine:
+        from . import report_rich
+        export_result = report_rich.combine_results(results)
+    else:
+        export_result = results[0]
+    n = len(export_result.get("findings", []))
     base = os.path.splitext(out)[0]
     if fmt.strip().lower() == "auto":
         fmts = ["pdf"] if out.lower().endswith(".pdf") else \
@@ -1585,10 +1609,17 @@ def report(source: str, out: str, target: str, client: str | None, scope: str | 
     else:
         fmts = [x.strip().lower() for x in fmt.split(",") if x.strip()]
     _html = None
+
+    def _render_html() -> str:
+        if rstyle == "rich":
+            from . import report_rich
+            return report_rich.build_combined_report(results, meta=rmeta)
+        return build_report(export_result, target=target, meta=rmeta, concise=concise)
+
     written = []
     for fm in fmts:
         if fm in ("html", "pdf") and _html is None:
-            _html = build_report(result, target=target, meta=rmeta, concise=concise)
+            _html = _render_html()
         if fm == "html":
             p = base + ".html"
             with open(p, "w", encoding="utf-8") as fh:
@@ -1600,16 +1631,16 @@ def report(source: str, out: str, target: str, client: str | None, scope: str | 
         elif fm == "xlsx":
             from .export import to_xlsx
             p = base + ".xlsx"
-            to_xlsx(result, p, meta={**rmeta, "target": target})
+            to_xlsx(export_result, p, meta={**rmeta, "target": target})
         elif fm == "csv":
             from .export import to_csv
             p = base + ".csv"
-            to_csv(result, p)
+            to_csv(export_result, p)
         elif fm == "burp":
             # Burp Suite XML — upload on ASM-NG's BURP page (tagged source=d4st there).
             from .export import to_burp_xml
             p = base + ".burp.xml"
-            to_burp_xml(result, p)
+            to_burp_xml(export_result, p)
         else:
             continue
         written.append(p)
