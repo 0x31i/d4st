@@ -83,8 +83,11 @@ def _resolve_auth(a: dict, slug: str) -> dict:
         "capture_timeout_ms": a.get("capture_timeout_ms"),  # login capture/mint timeout (ms); 30000 downstream default
         "prewarm": bool(a.get("prewarm", False)),           # cold-start SPA: GET origin + settle before capture
         "warm_seconds": a.get("warm_seconds"),              # settle seconds when prewarm (60 downstream default)
+        "on_fail": str(a.get("on_fail") or "abort").strip().lower(),  # abort | unauth (fall back to an unauth scan)
         "second": None,
     }
+    if out["on_fail"] not in ("abort", "unauth"):
+        raise ConfigError("auth.on_fail must be 'abort' (default) or 'unauth'")
     sec = a.get("second")
     if sec:
         out["second"] = {
@@ -162,6 +165,10 @@ auth:
   capture_timeout_ms: 30000                # login capture/mint timeout; raise for slow/cold-start logins (e.g. 180000)
   prewarm: false                           # true: GET the origin + settle before a cold-start SPA login
   warm_seconds: 60                         # settle seconds when prewarm is true
+  on_fail: abort                           # abort (default) | unauth: if the login fails, scan the
+                                           #   target UNAUTHENTICATED instead of aborting. The failure
+                                           #   is logged loudly and the report flags the target as
+                                           #   "authentication failed - scanned unauthenticated".
   # second account unlocks the two-account horizontal BOLA/IDOR matrix:
   # second:
   #   username_env: EXAMPLE_USER_B
