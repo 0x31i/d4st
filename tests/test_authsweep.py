@@ -82,7 +82,7 @@ def test_render_contains_all_status_labels(tmp_path):
     assert "AUTHENTICATED" in html
     assert "AUTH FAILED → UNAUTH" in html
     assert "AUTH FAILED" in html
-    assert "UNAUTH TARGET (no login)" in html
+    assert "NO LOGIN · UNAUTH TARGET" in html
     assert "fhc-prod" in html
     assert "2026-12-16 08:00:00 UTC" in html
     # the OK member's screenshot is embedded inline (self-contained)
@@ -94,7 +94,7 @@ def test_render_contains_all_status_labels(tmp_path):
     # failed/fallback members show their login error and a no-screenshot note
     assert "login 500" in html
     assert "timeout" in html
-    assert "No proof-of-login image" in html
+    assert "no login screenshot for this target" in html
 
 
 def test_render_escapes_html_injection():
@@ -119,6 +119,24 @@ def test_render_is_self_contained_no_external_refs(tmp_path):
 def test_render_empty_members():
     html = A.render_sweep_html([])
     assert "No members in this sweep." in html
+
+
+def test_render_is_tiled_gallery_with_lightbox(tmp_path):
+    shot = {"path": _write_png(str(tmp_path / "b.png")), "sha256": "d00d", "title": "",
+            "http_status": 200, "final_url": "https://x.test/home", "error": None}
+    html = A.render_sweep_html(
+        [{"name": "alpha", "target": "https://a.test", "method": "capture", "status": "ok",
+          "session": {}, "shot": shot}])
+    # tiled grid, not a vertical list
+    assert 'class="grid"' in html
+    assert "grid-template-columns:repeat(auto-fill" in html
+    # click-to-expand: a band thumbnail wired to the lightbox, and the lightbox + handlers exist
+    assert 'class="band"' in html
+    assert 'onclick="zoom(this)"' in html
+    assert 'id="lb"' in html and "function zoom(" in html and "function closeLb(" in html
+    assert "click to expand" in html
+    # the band's caption travels on a data attribute (not a giant inline JS string)
+    assert "data-caption=" in html
 
 
 # --------------------------------------------------------------------------- capture (browser-free)
@@ -174,7 +192,7 @@ def test_finalize_sweep_report_collects_sidecars_and_renders(tmp_path, monkeypat
     assert "alpha" in html and "bravo" in html and "ehrd" in html and "ghost" in html
     assert "AUTHENTICATED" in html          # alpha
     assert "AUTH FAILED → UNAUTH" in html   # bravo fallback
-    assert "UNAUTH TARGET (no login)" in html  # ehrd skipped
+    assert "NO LOGIN · UNAUTH TARGET" in html  # ehrd skipped
     assert "no preflight result recorded" in html  # ghost crashed
 
 

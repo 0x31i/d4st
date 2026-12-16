@@ -995,7 +995,10 @@ def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, 
             sess_obj = None
         shot = None
         if do_shot and sess_obj is not None:
-            shot_url = meta.get("validity_url") or cfg["target"]
+            # Render the app's authenticated LANDING (the target root is a UI page for both auth
+            # types), not the validity probe — a token-API validity URL is a JSON endpoint that a
+            # browser renders blank. The capture then crops to the logged-in top-chrome band.
+            shot_url = cfg["target"]
             shot_path = os.path.splitext(cfg["output"])[0] + ".authshot.png" \
                 if cfg["output"].lower().endswith(".json") else cfg["output"] + ".authshot.png"
             console.print(f"[dim]proof-of-login screenshot → {shot_path}[/dim]")
