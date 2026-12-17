@@ -978,7 +978,7 @@ def _auth_method_label(auth: dict) -> str:
 
 def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, *,
                                 duration_s: float, do_shot: bool) -> None:
-    """Record a successful preflight as a sweep sidecar, optionally with a proof-of-login screenshot.
+    """Record a successful preflight as a sweep sidecar (status + login method + validity-probe proof).
 
     Best-effort: a reporting sidecar must never break a preflight, so every step is guarded."""
     import datetime as _dt
@@ -994,30 +994,12 @@ def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, 
         except Exception:  # noqa: BLE001
             sess_obj = None
         method = _auth_method_label(cfg["auth"])
-        # Always record a textual proof from the validity probe (works for every auth type).
+        # Record the proof the auth probe accepted — the validity URL + the status it returned.
+        # This is honest for every auth type (browser-session or token/API) and carries no app data.
         proof = {"validity_url": meta.get("validity_url"), "http_status": meta.get("login_status"),
                  "marker": meta.get("validity_marker")}
-        shot = None
-        if do_shot and sess_obj is not None and method == "capture":
-            # Only a real BROWSER session (capture) can render a logged-in UI to screenshot. A
-            # token/API app (mint) has no browsable logged-in page — a browser navigation hits the
-            # login page or 404, and rendering its authenticated API response would expose PHI — so
-            # those are proven textually by the validity probe instead.
-            shot_url = cfg["target"]      # the app's authenticated landing (a UI page for capture apps)
-            shot_path = os.path.splitext(cfg["output"])[0] + ".authshot.png" \
-                if cfg["output"].lower().endswith(".json") else cfg["output"] + ".authshot.png"
-            console.print(f"[dim]proof-of-login screenshot → {shot_path}[/dim]")
-            raw = authsweep.capture_auth_proof(sess_obj, shot_url, shot_path)
-            ok, why = authsweep.usable_shot(raw)
-            if ok:
-                shot = raw
-            else:
-                # Not a usable logged-in band (blank / landed on login). Don't embed a misleading
-                # image — fall back to the textual validity proof and say why.
-                proof["note"] = f"no browser proof image: {why}"
-                console.print(f"[dim]  (no proof image: {why})[/dim]")
-        elif do_shot and method != "capture":
-            proof["note"] = "token/API app — authenticated via the validity probe (no browsable UI)"
+        if method != "capture":
+            proof["note"] = "token/API app — authenticated via the login-API validity probe"
         member = {
             "name": name, "target": cfg["target"], "method": method,
             "status": "ok", "error": None, "duration_s": round(duration_s, 2),
@@ -1030,7 +1012,6 @@ def _write_preflight_ok_sidecar(cfg: dict, config_path: str, session_path: str, 
                 "login_status": meta.get("login_status"),
             },
             "proof": proof,
-            "shot": shot,
         }
         authsweep.write_member_result(cfg["output"], member)
     except Exception as exc:  # noqa: BLE001
@@ -1048,7 +1029,7 @@ def _write_preflight_fail_sidecar(cfg: dict, config_path: str, *, reason: str, s
             "target": cfg["target"], "method": _auth_method_label(cfg["auth"]),
             "status": status, "error": reason, "duration_s": None,
             "captured_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
-            "session": {}, "shot": None,
+            "session": {},
         }
         authsweep.write_member_result(cfg["output"], member)
     except Exception as exc:  # noqa: BLE001
@@ -1218,7 +1199,7 @@ def _job_argv(job: dict, preflight_only: bool, sweep_shot: bool = False) -> list
     if preflight_only:
         argv += ["--preflight-only"]
         if sweep_shot:
-            # the member writes its own sweep sidecar + proof screenshot; the parent collects them
+            # the member writes its own sweep sidecar; the parent collects them
             argv += ["--sweep-shot"]
     return argv
 
@@ -1230,7 +1211,7 @@ def _run_jobs(jobs: list, concurrency: int, preflight_only: bool, suite_name: st
     concurrency == 1 streams each member's output live; > 1 redirects each to a per-member
     log file (so parallel output does not interleave) and prints a start/finish line.
 
-    `sweep_report` (preflight only): each member writes a sweep sidecar + proof-of-login screenshot;
+    `sweep_report` (preflight only): each member writes a sweep sidecar;
     after the run this assembles them into one self-contained HTML auth-sweep report.
     """
     sweep_on = bool(sweep_report and preflight_only)
@@ -1358,7 +1339,7 @@ def _finalize_sweep_report(jobs: list, results: dict, sweep_report: str, suite_n
         if job.get("kind") == "unauth":
             members.append({
                 "name": job["name"], "target": job.get("url"), "method": "unauth",
-                "status": "skipped", "error": None, "session": {}, "shot": None,
+                "status": "skipped", "error": None, "session": {},
             })
             continue
         out = _member_output(job)
@@ -1368,7 +1349,7 @@ def _finalize_sweep_report(jobs: list, results: dict, sweep_report: str, suite_n
             rc = results.get(job["name"])
             m = {"name": job["name"], "target": None, "method": "—",
                  "status": "failed", "error": f"no preflight result recorded (rc={rc})",
-                 "session": {}, "shot": None}
+                 "session": {}}
         members.append(m)
 
     try:
@@ -1379,9 +1360,9 @@ def _finalize_sweep_report(jobs: list, results: dict, sweep_report: str, suite_n
             os.makedirs(parent, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(html)
-        shots = sum(1 for m in members if (m.get("shot") or {}).get("path"))
+        authed = sum(1 for m in members if (m.get("status") or "").lower() == "ok")
         console.print(f"[green]auth-sweep report[/green] → {path} "
-                      f"[dim]({len(members)} member(s), {shots} proof screenshot(s))[/dim]")
+                      f"[dim]({len(members)} member(s), {authed} authenticated)[/dim]")
     except Exception as exc:  # noqa: BLE001 — reporting must never mask the preflight's own result
         console.print(f"[yellow]could not write auth-sweep report[/yellow]: {exc}")
 
@@ -1445,10 +1426,10 @@ def _member_diag_path(job: dict, *, since: float) -> str | None:
                    "Overrides a suite's own concurrency. Default 1 (sequential).")
 @click.option("--sweep-report", is_flag=False, flag_value="AUTO", default=None,
               help="With --preflight-only: build a self-contained HTML auth-sweep report "
-                   "(status + login method + proof-of-login screenshot per app). Bare flag "
+                   "(status + login method + validity-probe proof per app). Bare flag "
                    "auto-names it in the results dir; pass a path to choose the file.")
 @click.option("--sweep-shot", is_flag=True, default=False, hidden=True,
-              help="Internal: a suite member writes its own sweep sidecar + proof screenshot.")
+              help="Internal: a suite member writes its own sweep sidecar.")
 def run(config_paths: tuple, preflight_only: bool, concurrency: int | None,
         sweep_report: str | None, sweep_shot: bool) -> None:
     """Run an engagement from a config, or a whole environment from a suite file.

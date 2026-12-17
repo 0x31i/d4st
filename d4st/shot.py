@@ -161,11 +161,6 @@ def capture(
     timeout: float = 30.0,
     policy: Optional[Policy] = None,
     ignore_https_errors: bool = True,
-    storage_state: Optional[dict] = None,
-    init_script: Optional[str] = None,
-    wait_until: str = "load",
-    settle_networkidle_ms: int = 0,
-    clip: Optional[dict] = None,
 ) -> ShotResult:
     """Capture a PNG of `url` rendered in headless Chromium and return a ShotResult.
 
@@ -202,22 +197,6 @@ def capture(
         timeout: per-operation timeout in seconds.
         policy: callable policy(method, url) -> bool | (ok, reason); checked before launch.
         ignore_https_errors: tolerate self-signed/invalid certs (bench default True).
-        storage_state: a Playwright storageState dict (cookies + per-origin localStorage) to seed
-            the context with — used to render an AUTHENTICATED page (e.g. proof-of-login). When set,
-            its cookies apply; any `cookies` passed are added on top. localStorage-backed SPAs come
-            back logged in because storageState carries their localStorage.
-        init_script: JS added to the context via add_init_script BEFORE navigation (runs on every
-            document). Use it to repopulate sessionStorage (which storageState cannot carry) so a
-            token-in-sessionStorage SPA renders authenticated.
-        wait_until: Playwright navigation wait state ("load" | "domcontentloaded" | "networkidle" |
-            "commit"). Default "load" (prior behavior). Use "domcontentloaded" + settle_networkidle_ms
-            for a SPA so the shell renders fast and XHR-driven content is given time to paint.
-        settle_networkidle_ms: after navigation, best-effort wait (ms) for the network to go idle,
-            so an SPA's data-driven content renders before the shot. Capped and non-fatal — a
-            long-poll / WebSocket app (never idle) still captures after the wait, with a note.
-        clip: {x, y, width, height} region to screenshot (e.g. a top-chrome band that proves login
-            without the data panels below). Falls back to the full/viewport shot if it is out of
-            bounds. Ignored when element_selector is set.
 
     Returns:
         ShotResult with the PNG path, sha256 of the bytes, and UTC capture timestamp.
@@ -254,19 +233,11 @@ def capture(
                 viewport={"width": vw, "height": vh},
                 ignore_https_errors=ignore_https_errors,
                 extra_http_headers=(headers or None),
-                storage_state=(storage_state or None),
             )
             if cookies:
                 # Cookie dicts are already Playwright-shaped; inject before navigation so the
-                # authenticated render is served. (storage_state cookies, if any, are already in.)
+                # authenticated render is served.
                 context.add_cookies(cookies)
-            if init_script:
-                # Runs on every document before its scripts — repopulates sessionStorage so a
-                # token-in-sessionStorage SPA comes back authenticated. Never fatal.
-                try:
-                    context.add_init_script(init_script)
-                except Exception as exc:  # noqa: BLE001
-                    error_note = _append_note(error_note, f"init_script error: {exc}")
 
             # Per-request policy enforcement: when a policy hook is provided, consult it for EVERY
             # request the page makes — the top-level navigation AND every sub-request a script
@@ -302,22 +273,13 @@ def capture(
 
             page.on("console", _on_console)
 
-            response = page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            response = page.goto(url, wait_until="load", timeout=timeout_ms)
             if response is not None:
                 try:
                     status = response.status
                 except Exception:  # noqa: BLE001
                     status = None
             final_url = page.url
-
-            # Let an SPA's XHR-driven content paint before the shot (so we don't capture a blank
-            # shell). Best-effort and capped: a long-poll/WebSocket app never goes idle, so this
-            # must not hang or hard-fail the capture.
-            if settle_networkidle_ms and settle_networkidle_ms > 0:
-                try:
-                    page.wait_for_load_state("networkidle", timeout=settle_networkidle_ms)
-                except Exception:  # noqa: BLE001
-                    error_note = _append_note(error_note, "network did not go idle; captured anyway")
 
             # eval_js: operator-supplied; may reveal/trigger the state being proved (see WARNING).
             if eval_js:
@@ -351,14 +313,6 @@ def capture(
                     error_note = _append_note(
                         error_note,
                         f"element_selector {element_selector!r} not found; captured full page")
-                    png_bytes = page.screenshot(full_page=full_page)
-            elif clip:
-                # A region shot (e.g. a top-chrome band). Out-of-bounds clips raise in Playwright,
-                # so fall back to the normal shot rather than losing the capture.
-                try:
-                    png_bytes = page.screenshot(clip=clip)
-                except Exception as exc:  # noqa: BLE001
-                    error_note = _append_note(error_note, f"clip {clip} failed ({exc}); full shot")
                     png_bytes = page.screenshot(full_page=full_page)
             else:
                 png_bytes = page.screenshot(full_page=full_page)
