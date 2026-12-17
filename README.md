@@ -155,7 +155,7 @@ current roster:
 | `d4st doctor` | Health-check the install (Docker, headless browser, scanner roster, detection freshness, optional target reachability) with a fix for each issue. Run it first. |
 | `d4st detect <url>` | Fingerprint a target (SPA / classic / API + stack) and print the recommended next command. No scan, no side effects. |
 | `d4st init` | Guided onboarding: fingerprint the app, record the login in a browser, generate the auth profile + a ready `engagement.yaml`. |
-| `d4st run <engagement.yaml>` | Run a full engagement from one config file (auto-captures session, exports all tuning, scans), or a whole environment from a suite file. `--preflight-only` for a dry auth-readiness check; add `--sweep-report` to that for a self-contained HTML auth-sweep report (per-app status + login method + proof-of-login screenshot). |
+| `d4st run <engagement.yaml>` | Run a full engagement from one config file (auto-captures session, exports all tuning, scans), or a whole environment from a suite file. `--preflight-only` for a dry auth-readiness check; add `--sweep-report` to that for a self-contained HTML auth-sweep report (per-app status + login method + validity-probe proof). |
 | `d4st init-config` | Write a blank commented `engagement.yaml` template to fill in by hand. |
 | `d4st auth init <login-url>` | Record-to-configure: log in once, auto-detect selectors + token, write the auth profile. |
 | `d4st auth capture` | Establish and persist a login session from an existing profile (form / SSO / TOTP). |
