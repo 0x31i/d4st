@@ -17,6 +17,7 @@ See docs/report-plan.md.
 from __future__ import annotations
 
 import html as _html
+import re
 from collections import Counter, OrderedDict
 
 # ---- vulnerability knowledge base (category -> title/severity/cwe/owasp/desc/fix) ----
@@ -404,6 +405,26 @@ VULN_META: dict[str, dict] = {
              "warrant manual message-flow review.",
         fix="Ensure the realtime channel enforces the same authentication/authorization as the HTTP "
             "API and validates every inbound message."),
+    "cors-misconfiguration": dict(
+        title="CORS Misconfiguration", severity="medium", cwe="CWE-942",
+        owasp="A05:2021 Security Misconfiguration",
+        desc="The application returns a permissive Cross-Origin Resource Sharing (CORS) policy — for "
+             "example reflecting the request Origin back in Access-Control-Allow-Origin, allowing a "
+             "wildcard, or pairing a permissive/ reflected origin with Access-Control-Allow-"
+             "Credentials: true. A permissive CORS policy can let an attacker-controlled origin read "
+             "authenticated responses out of a victim's browser.",
+        fix="Serve a strict CORS policy: allow only an explicit allow-list of trusted origins, never "
+            "reflect an arbitrary Origin header, and never combine Access-Control-Allow-Credentials: "
+            "true with a wildcard or a reflected origin. Default to no CORS on sensitive endpoints."),
+    "dom-data-manipulation": dict(
+        title="DOM Data Manipulation", severity="info", cwe="—", owasp="—",
+        desc="d4st's client-side (DOM) analysis flagged rendered content matching a data-manipulation "
+             "signature: data handled, stored or rendered in the browser DOM that may be readable or "
+             "modifiable on the client. Recorded as an informational client-side observation for "
+             "manual review — it is not an exploited server-side vulnerability.",
+        fix="Treat all DOM-sourced data as untrusted: validate and encode any client-controlled value "
+            "before it reaches a DOM sink, keep sensitive data out of the client where practical, and "
+            "enforce server-side authorization for every action the client can initiate."),
     "other": dict(
         title="Other Finding", severity="info", cwe="—", owasp="—",
         desc="A finding reported by a scanner that does not map to a standard category.",
@@ -450,6 +471,9 @@ _CLASSES: dict[str, list] = {
                          "CWE-1021: Improper Restriction of Rendered UI Layers"],
     "pii-disclosure": ["CWE-200: Exposure of Sensitive Information", "CWE-359: Exposure of Private Personal Information"],
     "info-disclosure": ["CWE-200: Exposure of Sensitive Information", "CWE-209: Generation of Error Message with Sensitive Information"],
+    "cors-misconfiguration": ["CWE-942: Permissive Cross-domain Policy with Untrusted Domains",
+                              "CWE-346: Origin Validation Error"],
+    "dom-data-manipulation": [],
     "other": [],
 }
 _REFS: dict[str, list] = {
@@ -500,6 +524,9 @@ _REFS: dict[str, list] = {
                        ("HHS: HIPAA Security Rule", "https://www.hhs.gov/hipaa/for-professionals/security/index.html")],
     "info-disclosure": [("OWASP: Information exposure", "https://owasp.org/www-community/Improper_Error_Handling"),
                         ("PortSwigger: Information disclosure", "https://portswigger.net/web-security/information-disclosure")],
+    "cors-misconfiguration": [("PortSwigger: CORS", "https://portswigger.net/web-security/cors"),
+                              ("OWASP: CORS OriginHeaderScrutiny", "https://owasp.org/www-community/attacks/CORS_OriginHeaderScrutiny")],
+    "dom-data-manipulation": [("OWASP WSTG: Client-side testing", "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/11-Client-side_Testing/")],
     "other": [],
 }
 
@@ -507,8 +534,31 @@ SEV_ORDER = ["critical", "high", "medium", "low", "info"]
 SEV_RANK = {s: i for i, s in enumerate(SEV_ORDER)}
 
 
+_SLUG_ACRONYMS = {"dom", "cors", "tls", "ssl", "pii", "api", "http", "https", "url", "uri",
+                  "ssrf", "xss", "csrf", "idor", "xxe", "sql", "jwt", "waf", "mac", "ip",
+                  "hsts", "csp", "csv", "html", "dns", "smtp", "rce", "lfi", "rfi", "ldap"}
+
+
+def _prettify_slug(cat: str) -> str:
+    """Turn an unmapped scanner slug (e.g. ``dom-data-manipulation``) into a
+    readable title (``DOM Data Manipulation``) so a category d4st recognises but
+    the KB has no curated entry for never renders as the generic "Other Finding"."""
+    words = [w for w in re.split(r"[-_\s]+", (cat or "").strip()) if w]
+    if not words:
+        return VULN_META["other"]["title"]
+    return " ".join(w.upper() if w.lower() in _SLUG_ACRONYMS else w.capitalize()
+                    for w in words)
+
+
 def _meta_for(cat: str) -> dict:
-    base = VULN_META.get(cat, VULN_META["other"])
+    base = VULN_META.get(cat)
+    if base is None:
+        # Unmapped slug: keep the generic bucket's description/fix but derive a
+        # readable title from the slug itself. Only the literal 'other' catch-all
+        # keeps the "Other Finding" title.
+        base = dict(VULN_META["other"])
+        if cat and cat != "other":
+            base["title"] = _prettify_slug(cat)
     return {**base, "classes": _CLASSES.get(cat, []), "refs": _REFS.get(cat, [])}
 
 
@@ -937,7 +987,13 @@ pre.repro{background:#08140d;color:#9ff0c0;box-shadow:inset 0 0 0 1px #14311f}
   .section.first{page-break-before:avoid;break-before:avoid}
   h2,h3{page-break-after:avoid;break-after:avoid}
   .grouphead{page-break-before:always;break-before:page}
-  .finding{page-break-before:always;break-before:page}
+  /* Findings FLOW down the page instead of each forcing a new page (which
+     ballooned the PDF to 100+ pages of mostly-blank sheets). Each finding's
+     inner blocks still stay intact (.block etc. below); the title row stays
+     glued to its first block so it never orphans at a page foot. */
+  .finding{margin-top:18px;padding-top:2px}
+  .finding:first-of-type{margin-top:6px}
+  .finding .top{page-break-after:avoid;break-after:avoid}
   .nobreak{page-break-before:avoid!important;break-before:avoid!important}
   .block,.proof,.pane,.callout,.statc,.riskrow,.reason,.remedy{page-break-inside:avoid;break-inside:avoid}
   pre{white-space:pre-wrap}
@@ -1295,8 +1351,13 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
     legend = "".join(
         f"<span class='li'><span class='dot sd-{sname[s]}'></span>{s.capitalize()} <b>{sev_counts.get(s, 0)}</b></span>"
         for s in SEV_ORDER)
+    # `targets` may arrive as an int count OR as the list of injection-target
+    # URLs; coerce to a count so the headline never dumps a raw URL list.
+    _targets = result.get('targets', 0)
+    _n_targets = (len(_targets)
+                  if isinstance(_targets, (list, tuple, set, dict)) else _targets)
     tested = (f"exercising {len(result.get('urls', []) or [])} discovered URLs across "
-              f"{result.get('targets', 0)} injection targets")
+              f"{_n_targets} injection targets")
     exec_html = f"""
     <section class="section first pad">
       <div class="eyebrow"><span class="num">01</span> Executive Summary <span class="rule"></span></div>
