@@ -1126,6 +1126,13 @@ def _render_finding(f: dict, anchor: str, nobreak: bool = False, concise: bool =
     cat = f.get("category", "other")
     meta = _meta_for(cat)
     sev = severity_for(f)   # verified/confidence-aware (not just the category base)
+    # Per-finding authored overrides (from the store's denormalized columns) win over the
+    # category VKB defaults, so a report rebuilt from the store shows the authored
+    # title/description/remediation/owasp rather than the generic category label.
+    _title = f.get("vtitle") or f.get("title") or meta["title"]
+    _desc = f.get("vdesc") or meta["desc"]
+    _fix = f.get("vfix") or meta["fix"]
+    _owasp = f.get("owasp") or meta["owasp"]
     # concise mode bounds giant blobs: a GENEROUS cap on crit/high (full request + headers +
     # substantial response body) and a tight cap on medium/low/info noise. The full report
     # (no --concise) keeps everything uncapped.
@@ -1159,14 +1166,14 @@ def _render_finding(f: dict, anchor: str, nobreak: bool = False, concise: bool =
         # REFUTED as false positives, verified is False, are filtered out of the report upstream).
         badges += "<span class='badge v-no'>requires manual verification</span>"
 
-    blocks = [f"<div class='block'><div class='h'>Description</div><div class='prose'>{_esc(meta['desc'])}</div></div>"]
+    blocks = [f"<div class='block'><div class='h'>Description</div><div class='prose'>{_esc(_desc)}</div></div>"]
     if reason:
         blocks.append("<div class='block'><div class='h'>Issue detail — why this is a finding</div>"
                       f"<div class='reason'>{_esc(reason)}</div></div>")
     chips = []
     if param:
         chips.append(f"<span class='chip'>parameter: {_esc(param)}</span>")
-    chips.append(f"<span class='chip'>{_esc(meta['owasp'])}</span>")
+    chips.append(f"<span class='chip'>{_esc(_owasp)}</span>")
     for c in meta["classes"]:
         chips.append(f"<span class='chip'>{_esc(c)}</span>")
     chips.append(f"<span class='chip'>detected by: {_esc(tool)}</span>")
@@ -1200,14 +1207,14 @@ def _render_finding(f: dict, anchor: str, nobreak: bool = False, concise: bool =
         blocks.append(f"<div class='block'><div class='h'>References</div><ul class='reflist'>{refs}</ul></div>")
     if verified is not True:
         blocks.append(_verify_block(cat))
-    blocks.append(f"<div class='block'><div class='h'>Remediation</div><div class='remedy'>{_esc(meta['fix'])}</div></div>")
+    blocks.append(f"<div class='block'><div class='h'>Remediation</div><div class='remedy'>{_esc(_fix)}</div></div>")
 
     nb = " nobreak" if nobreak else ""
     return f"""
     <div class="finding {sev}{nb}" id="{anchor}">
       <div class="top">
         <div class="ftitle">
-          <div class="t">{_esc(meta['title'])}</div>
+          <div class="t">{_esc(_title)}</div>
           <div class="badges"><span class="sevtag {sev}">{_esc(sev)}</span>{badges}</div>
           <div class="loc"><span class="m">{_esc(method)}</span> {_esc(url)}</div>
         </div>
@@ -1357,7 +1364,7 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
         first = items[0]
         conf = first.get("confidence") or ("verified" if first.get("verified") else "")
         loc = urlsplit(items[0].get("url", "")).path or items[0].get("url", "")
-        idx_rows += (f"<tr><td><a href='#f-{cat}'>{_esc(m['title'])}</a> <span class='idxcount'>×{len(items)}</span></td>"
+        idx_rows += (f"<tr><td><a href='#f-{cat}'>{_esc(first.get('vtitle') or first.get('title') or m['title'])}</a> <span class='idxcount'>×{len(items)}</span></td>"
                      f"<td class='mono' style='font-size:11.5px;color:var(--ink3)'>{_esc(loc)}</td>"
                      f"<td><span class='sevtag {s}'>{_esc(s)}</span></td>"
                      f"<td class='conftag'>{_esc(conf)}</td></tr>")
@@ -1376,7 +1383,7 @@ def build_report(result: dict, target: str = "", meta: dict | None = None,
     for gi, (cat, items) in enumerate(groups.items()):
         m = _meta_for(cat)
         gh_cls = "grouphead" + (" nobreak" if gi == 0 else "")
-        detail_parts.append(f"<h3 class='{gh_cls}' id='f-{cat}'>{_esc(m['title'])}"
+        detail_parts.append(f"<h3 class='{gh_cls}' id='f-{cat}'>{_esc(items[0].get('vtitle') or items[0].get('title') or m['title'])}"
                             f"<span class='gc'>{len(items)} instance{'s' if len(items) != 1 else ''}</span></h3>")
         for ii, f in enumerate(items):
             detail_parts.append(_render_finding(f, f"f-{cat}-{ii}", nobreak=(ii == 0),
