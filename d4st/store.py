@@ -431,6 +431,9 @@ def reconstruct_result(con: sqlite3.Connection, scan_id: str) -> dict | None:
             "verified": None if f["verified"] is None else bool(f["verified"]),
             "verify_note": f["verify_note"], "payload": f["payload"], "detection": f["detection"],
             "confidence": f["confidence"], "raw_output": f["raw_output"], "repro": f["repro"],
+            "severity": f["severity"], "cwe": f["cwe"], "owasp": f["owasp"],
+            "vtitle": f["vtitle"], "vdesc": f["vdesc"], "vfix": f["vfix"],
+            "title": f["vtitle"],
             "evidence_log": el})
     urls = [r["url"] for r in con.execute(
         "SELECT url FROM frontier_urls WHERE scan_id=?", (scan_id,))]
